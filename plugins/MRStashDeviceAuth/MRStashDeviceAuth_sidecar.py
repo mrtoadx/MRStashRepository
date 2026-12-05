@@ -155,6 +155,31 @@ DEFAULT_PORT         = 9997
 STREAM_CHUNK_SIZE    = 1024 * 64
 LOG_MAX_LINES        = 1000
 
+# Code identity. A plugin update replaces this file on disk but not the code
+# already running, so /health reports which code is live; the Start task and
+# the update watcher compare it with the file on disk.
+SELF_FILE            = Path(__file__).resolve()
+UPDATE_CHECK_SECONDS = 15
+UPDATE_MAX_WAIT      = 30 * 60      # restart anyway after this long, even if busy
+
+
+def _file_hash(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+
+
+def _plugin_version() -> str:
+    try:
+        text = (SELF_FILE.parent / "MRStashDeviceAuth.yml").read_text()
+        m = re.search(r"^version:\s*(\S+)", text, re.M)
+        return m.group(1) if m else "?"
+    except OSError:
+        return "?"
+
+
+CODE_HASH      = _file_hash(SELF_FILE)
+PLUGIN_VERSION = _plugin_version()
+
 # Pending-action queue
 ACTION_TYPES          = {"delete_scene"}
 ACTION_HISTORY_DAYS   = 30          # resolved actions older than this are pruned
@@ -787,6 +812,26 @@ def _get_code_from_request() -> str:
 # ---------------------------------------------------------------------------
 app = Flask(__name__)
 
+# Requests in progress, so an update restart can wait for a quiet moment
+# instead of cutting off a video stream. teardown_request runs when a
+# streamed response has finished, not when it starts.
+_inflight = 0
+_inflight_lock = threading.Lock()
+
+
+@app.before_request
+def _count_request_start():
+    global _inflight
+    with _inflight_lock:
+        _inflight += 1
+
+
+@app.teardown_request
+def _count_request_end(_exc):
+    global _inflight
+    with _inflight_lock:
+        _inflight = max(0, _inflight - 1)
+
 
 @app.after_request
 def add_cors(response):
@@ -809,7 +854,8 @@ def options_handler(path=""):
 @app.get("/health")
 def health():
     key = _read_stash_api_key()
-    return jsonify({"status": "ok", "pid": os.getpid(), "stash_key_set": bool(key)})
+    return jsonify({"status": "ok", "pid": os.getpid(), "stash_key_set": bool(key),
+                    "version": PLUGIN_VERSION, "code": CODE_HASH})
 
 
 _STUB_HTML = """<!doctype html>
@@ -1547,6 +1593,13 @@ def _write_pid() -> None:
 
 
 def _remove_pid() -> None:
+    # Only our own: during an update handoff the replacement may already
+    # have written its PID by the time this process exits.
+    try:
+        if int(PID_FILE.read_text().strip()) != os.getpid():
+            return
+    except (OSError, ValueError):
+        pass
     PID_FILE.unlink(missing_ok=True)
 
 
@@ -1583,29 +1636,82 @@ def _pid_is_sidecar(pid: int):
         return None
 
 
-def _health_pid(port: int):
-    """PID reported by a sidecar answering /health on this port, else None."""
+def _health(port: int):
+    """/health body of a sidecar answering on this port, else None."""
     try:
         resp = requests.get(f"http://127.0.0.1:{port}/health", timeout=2)
         body = resp.json() if resp.ok else {}
         if body.get("status") == "ok":
-            return body.get("pid", "?")
+            return body
     except Exception:
         pass
     return None
 
 
+def _health_pid(port: int):
+    """PID reported by a sidecar answering /health on this port, else None."""
+    body = _health(port)
+    return body.get("pid", "?") if body is not None else None
+
+
+def _terminate(pid: int) -> None:
+    """SIGTERM, then SIGKILL if it hasn't exited after 5 s."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(10):
+            time.sleep(0.5)
+            if not _pid_is_running(pid):
+                return
+        os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError) as exc:
+        log.warning("Could not terminate PID %d: %s", pid, exc)
+
+
+def _replace_outdated(port: int, body: dict) -> bool:
+    """Stop a healthy sidecar that runs different code from this file.
+
+    Returns True if it was stopped and the port is free for a new one.
+    Sidecars from before this check report no "code" and count as outdated.
+    """
+    pid = body.get("pid")
+    log.info("Sidecar on :%d (PID %s) runs code %s (version %s); this file is %s (version %s). "
+             "Replacing it.", port, pid, body.get("code", "unknown"), body.get("version", "?"),
+             CODE_HASH, PLUGIN_VERSION)
+    if not isinstance(pid, int) or pid == os.getpid():
+        log.warning("It did not report a usable PID; leaving it running.")
+        return False
+    if _pid_is_sidecar(pid) is False:
+        # Answering on our port with our /health, so it is a sidecar, but the
+        # PID is from another PID namespace (e.g. outside this container).
+        log.warning("PID %d is not visible as the sidecar from here; leaving it running.", pid)
+        return False
+    _terminate(pid)
+    for _ in range(20):
+        if _health(port) is None:
+            return True
+        time.sleep(0.5)
+    log.warning("Old sidecar still answering on :%d after termination.", port)
+    return False
+
+
 def _check_already_running(port: int) -> bool:
-    """True only if a sidecar is actually answering on `port`.
+    """True only if a sidecar running this same code is answering on `port`.
 
     A live PID in the PID file is not proof: it may be a reused PID, or a
-    sidecar that is hung. Clears whatever is in the way and returns False
-    when a new sidecar should be started.
+    sidecar that is hung. A healthy sidecar running older code (the plugin
+    was updated under it) is replaced. Clears whatever is in the way and
+    returns False when a new sidecar should be started.
     """
-    pid = _health_pid(port)
-    if pid is not None:
-        log.info("Sidecar already running and healthy on :%d (PID %s). Exiting.", port, pid)
-        return True
+    body = _health(port)
+    if body is not None:
+        if body.get("code") == CODE_HASH:
+            log.info("Sidecar already running and up to date on :%d (PID %s). Exiting.",
+                     port, body.get("pid", "?"))
+            return True
+        if not _replace_outdated(port, body):
+            return True          # couldn't replace it; don't fight over the port
+        PID_FILE.unlink(missing_ok=True)
+        return False
 
     try:
         pid = int(PID_FILE.read_text().strip())
@@ -1631,21 +1737,74 @@ def _check_already_running(port: int) -> bool:
 
     if ours:
         log.warning("Sidecar PID %d is not answering on :%d. Terminating it.", pid, port)
-        try:
-            os.kill(pid, signal.SIGTERM)
-            for _ in range(10):
-                time.sleep(0.5)
-                if not _pid_is_running(pid):
-                    break
-            else:
-                os.kill(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError) as exc:
-            log.warning("Could not terminate PID %d: %s", pid, exc)
+        _terminate(pid)
     else:
         log.warning("PID %d is alive but not answering on :%d, and this OS can't tell "
                     "whether it is the sidecar. Starting a new one anyway.", pid, port)
     PID_FILE.unlink(missing_ok=True)
     return False
+
+# ---------------------------------------------------------------------------
+# Plugin-update watcher
+# ---------------------------------------------------------------------------
+
+_restart_for_update = threading.Event()
+
+
+def _watch_for_update(server) -> None:
+    """Restart into the new code when the plugin is updated under us.
+
+    Polls this file. A change must be stable across two polls (the update
+    may still be writing it) and must compile (a broken update keeps the old
+    code serving). Then waits until no request is in flight, up to
+    UPDATE_MAX_WAIT, and stops the server; main() starts the replacement.
+    """
+    import py_compile
+
+    def stat():
+        try:
+            st = SELF_FILE.stat()
+            return st.st_mtime_ns, st.st_size
+        except OSError:
+            return None            # mid-replace: file briefly missing
+
+    seen = stat()
+    candidate = None               # hash seen once, waiting to be confirmed
+    while True:
+        time.sleep(UPDATE_CHECK_SECONDS)
+        now = stat()
+        if now is None or (now == seen and candidate is None):
+            continue
+        seen = now
+        try:
+            new_hash = _file_hash(SELF_FILE)
+        except OSError:
+            continue
+        if new_hash == CODE_HASH:
+            candidate = None
+            continue
+        if new_hash != candidate:
+            candidate = new_hash   # confirm on the next poll
+            continue
+        try:
+            py_compile.compile(str(SELF_FILE), doraise=True,
+                               cfile=os.path.join(tempfile.gettempdir(), "stashvr_sidecar_check.pyc"))
+        except py_compile.PyCompileError as exc:
+            log.error("Plugin file changed to %s but does not compile; staying on %s. %s",
+                      new_hash, CODE_HASH, exc)
+            candidate = None
+            continue
+
+        log.info("Plugin updated on disk (%s -> %s). Restarting when idle.", CODE_HASH, new_hash)
+        deadline = time.monotonic() + UPDATE_MAX_WAIT
+        while _inflight > 0 and time.monotonic() < deadline:
+            time.sleep(1)
+        if _inflight > 0:
+            log.warning("Still %d request(s) in flight after %d s; restarting anyway.",
+                        _inflight, UPDATE_MAX_WAIT)
+        _restart_for_update.set()
+        server.shutdown()          # makes serve_forever() return in main()
+        return
 
 # ---------------------------------------------------------------------------
 # Config from Stash's stdin JSON
@@ -1783,8 +1942,16 @@ def main():
     try:
         from werkzeug.serving import make_server
         server = make_server("0.0.0.0", port, app, threaded=True)
-        log.info("Sidecar listening on %s:%d", *server.server_address)
+        log.info("Sidecar listening on %s:%d (version %s, code %s)",
+                 *server.server_address, PLUGIN_VERSION, CODE_HASH)
+        threading.Thread(target=_watch_for_update, args=(server,), daemon=True,
+                         name="update-watcher").start()
         server.serve_forever()
+        if _restart_for_update.is_set():
+            server.server_close()  # free the port before the new process binds it
+            log.info("Sidecar PID %d handing over to the updated code.", os.getpid())
+            _spawn_detached_child(stash_input)
+            return
     except OSError as exc:
         log.error("FAILED to bind port %d: %s", port, exc)
         raise
