@@ -447,6 +447,9 @@
             color: #52525b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
         }
         .sda-reason { color: #a1a1aa; font-size: 0.75rem; font-style: italic; margin-top: 0.2rem; }
+        .sda-intent { font-size: 0.75rem; margin-top: 0.2rem; color: #d4d4d8; }
+        .sda-intent .danger { color: #f87171; font-weight: 600; }
+        .sda-warn { color: #fbbf24; font-size: 0.75rem; margin-top: 0.2rem; }
         .sda-btn-danger { background: #b91c1c; color: #fff; }
         .sda-pill {
             font-size: 0.68rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
@@ -598,14 +601,25 @@
             setSelected(allSelected ? new Set() : new Set(selectable.map((a) => a.id)));
         }
 
+        // A request may carry the device's own choice (Duplicate Manager);
+        // the toolbar checkbox only decides for requests that don't.
+        const effectiveDeleteFile = (a) =>
+            a.requested_delete_file === true || a.requested_delete_file === false
+                ? a.requested_delete_file : deleteFile;
+
         async function resolve(ids, decision) {
             if (!ids.length) return;
-            const label = `${ids.length} scene${ids.length === 1 ? "" : "s"}`;
             if (decision === "approve") {
-                const msg = deleteFile
-                    ? `Delete ${label} from Stash AND permanently delete the file(s) from disk?\n\nThis cannot be undone.`
-                    : `Remove ${label} from the Stash library?\n\nFiles stay on disk; a rescan will re-import them.`;
-                if (!confirm(msg)) return;
+                const chosen  = actionsList.filter((a) => ids.includes(a.id));
+                const nDelete = chosen.filter(effectiveDeleteFile).length;
+                const nRemove = chosen.length - nDelete;
+                const nMerge  = chosen.filter((a) => a.merge_into).length;
+                const sc = (n) => `${n} scene${n === 1 ? "" : "s"}`;
+                const lines = [];
+                if (nDelete) lines.push(`• Delete ${sc(nDelete)} from Stash AND permanently delete the file(s) from disk. This cannot be undone.`);
+                if (nRemove) lines.push(`• Remove ${sc(nRemove)} from the Stash library. Files stay on disk; a rescan will re-import them.`);
+                if (nMerge)  lines.push(`• Merge tags/performers of ${sc(nMerge)} into the kept copy.`);
+                if (!confirm(`Approve?\n\n${lines.join("\n")}`)) return;
             }
             setResolving(true);
             try {
@@ -668,6 +682,18 @@
                             .filter(Boolean).join(" · ")
                     ),
                     a.path && ce("div", { className: "sda-path", title: a.path }, a.path),
+                    ce("div", { className: "sda-intent" },
+                        a.requested_delete_file === true
+                            ? ce("span", { className: "danger" }, "Requested: delete file from disk")
+                        : a.requested_delete_file === false
+                            ? "Requested: remove from library (keep file)"
+                            : `No preference: ${deleteFile ? "file will be deleted" : "file kept"} (toolbar checkbox)`,
+                        a.merge_into && [" · then merge tags/performers into ",
+                            ce("a", {
+                                key: "m", href: `/scenes/${a.merge_into}`, target: "_blank", rel: "noopener",
+                                onClick: (e) => e.stopPropagation(),
+                            }, a.merge_into_title || `Scene ${a.merge_into}`)]
+                    ),
                     reasons.map((r, i) => ce("div", { key: i, className: "sda-reason" },
                         `“${r.reason}” — ${r.device_name}`))
                 ),
@@ -695,7 +721,10 @@
                 ce("div", { className: "sda-card-info" },
                     ce("strong", null, a.scene_title || `Scene ${a.scene_id}`),
                     ce("small", null,
-                        [detail, who && `from ${who}`, fmtTime(a.resolved_at)].filter(Boolean).join(" · "))
+                        [detail, a.status === "approved" && a.merge_into &&
+                            `merged into ${a.merge_into_title || `scene ${a.merge_into}`}`,
+                         who && `from ${who}`, fmtTime(a.resolved_at)].filter(Boolean).join(" · ")),
+                    a.warning && ce("div", { className: "sda-warn" }, `⚠ ${a.warning}`)
                 ),
                 ce("span", { className: `sda-pill ${a.status}` }, a.status)
             );
@@ -721,7 +750,7 @@
                             type: "checkbox", checked: deleteFile,
                             onChange: (e) => setDelFile(e.target.checked),
                         }),
-                        "Also delete files from disk"
+                        "Also delete files from disk (requests that didn't choose)"
                     ),
                     ce("span", { className: "sda-spacer" }),
                     ce("button", {

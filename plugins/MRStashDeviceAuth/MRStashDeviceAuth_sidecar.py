@@ -44,13 +44,19 @@ Endpoints
     GET  /screenshot/<scene_id>     Authenticated screenshot proxy (device token)
     GET  /preview/<scene_id>        Authenticated preview proxy (device token)
     POST /actions/request           Queue an action, e.g. {type:"delete_scene", scene_id}
+                                    optional: delete_file (device's intent: true = delete
+                                    the file too, false = remove from library only; omitted
+                                    = admin decides), merge_into (keeper scene id: its
+                                    tags/performers/rating absorb this scene's after delete)
     GET  /actions/mine[?scene_id=]  This device's requests + their status
     POST /actions/cancel            Withdraw this device's pending request {id}
+    POST /duplicates/exclude-tag    Find or create the _DuplicateExclude tag → {id, name}
 
   Admin-secret gated:
     GET  /summary                   {pending_pairings, pending_actions}
     GET  /actions?status=pending|all
     POST /actions/resolve           {ids:[…]|"all", decision:"approve"|"deny", delete_file}
+                                    (delete_file only applies to requests that didn't set it)
     GET  /logs?n=<lines>            Tail sidecar.log
     GET  /pending                   List pending pairing codes
     GET  /devices                   List paired devices
@@ -153,6 +159,11 @@ LOG_MAX_LINES        = 1000
 ACTION_TYPES          = {"delete_scene"}
 ACTION_HISTORY_DAYS   = 30          # resolved actions older than this are pruned
 ACTION_REASON_MAX_LEN = 280
+
+# Duplicate-manager support
+DUPLICATE_EXCLUDE_TAG = "_DuplicateExclude"
+DELETE_SUFFIX         = ".delete"   # Stash soft-deletes by renaming to "<name>.delete"
+MAX_NAME_BYTES        = 255         # ext4/xfs/apfs; SMB/eCryptfs can be lower
 
 # GraphQL mutations a headset may run through /graphql. Everything else is
 # rejected with 403 — destructive operations (sceneDestroy, deleteFiles,
@@ -461,6 +472,173 @@ def _destroy_scene(scene_id: str, delete_file: bool):
     if not (payload.get("data") or {}).get("sceneDestroy"):
         return False, "Stash returned false for sceneDestroy"
     return True, None
+
+
+def _gql_errors(payload: dict):
+    errs = payload.get("errors")
+    return "; ".join(e.get("message", "?") for e in errs) if errs else None
+
+
+def _fetch_scene_for_action(scene_id: str):
+    """Files and mergeable metadata, read at approval time (fresh, not the queued snapshot)."""
+    query = """
+    query FindScene($id: ID!) {
+      findScene(id: $id) {
+        id
+        title
+        rating100
+        tags { id }
+        performers { id }
+        files { id path basename }
+      }
+    }
+    """
+    payload = _stash_gql(query, {"id": scene_id}, timeout=15)
+    err = _gql_errors(payload)
+    if err:
+        raise RuntimeError(err)
+    return (payload.get("data") or {}).get("findScene")
+
+
+def _delete_would_overflow(basename: str) -> bool:
+    return len(basename.encode("utf-8")) + len(DELETE_SUFFIX.encode("utf-8")) > MAX_NAME_BYTES
+
+
+def _shorten_basename(name: str) -> str:
+    """
+    Shorten a basename so "<name>.delete" fits in MAX_NAME_BYTES, keeping the
+    extension and adding a short random tag to avoid collisions. Port of
+    DuplicateRules.ShortenBasename in the headset app.
+    """
+    budget = MAX_NAME_BYTES - len(DELETE_SUFFIX.encode("utf-8"))
+    dot = name.rfind(".")
+    ext, stem = (name[dot:], name[:dot]) if dot > 0 else ("", name)
+    room = budget - len(ext.encode("utf-8")) - 5          # "_xxxx"
+    if len(stem.encode("utf-8")) <= room:
+        return name
+    out, used = [], 0
+    for ch in stem:                                       # whole code points only
+        n = len(ch.encode("utf-8"))
+        if used + n > room:
+            break
+        out.append(ch)
+        used += n
+    return f"{''.join(out)}_{uuid.uuid4().hex[:4]}{ext}"
+
+
+def _shorten_long_filenames(scene: dict):
+    """
+    Rename any file whose name would overflow when Stash appends ".delete".
+    Returns an error message or None.
+    """
+    mutation = """
+    mutation Move($input: MoveFilesInput!) { moveFiles(input: $input) }
+    """
+    for f in scene.get("files") or []:
+        basename, path = f.get("basename") or "", f.get("path") or ""
+        if not _delete_would_overflow(basename):
+            continue
+        short  = _shorten_basename(basename)
+        folder = path[: len(path) - len(basename)].rstrip("/\\") if path.endswith(basename) \
+                 else os.path.dirname(path)
+        log.info("Name too long for soft-delete; renaming '%s' → '%s'", basename, short)
+        try:
+            payload = _stash_gql(mutation, {"input": {
+                "ids": [f["id"]], "destination_folder": folder, "destination_basename": short,
+            }})
+        except Exception as exc:
+            return f"Renaming long filename failed: {exc}"
+        err = _gql_errors(payload)
+        if err:
+            return f"Renaming long filename failed: {err}"
+    return None
+
+
+def _merge_metadata(keeper_id: str, loser: dict):
+    """Union the loser's tags/performers into the keeper; take its rating if the keeper has none."""
+    keeper = _fetch_scene_for_action(keeper_id)
+    if not keeper:
+        return f"Keeper scene {keeper_id} no longer exists"
+
+    def union(a, b):
+        ids = [x["id"] for x in (a or [])]
+        return ids + [x["id"] for x in (b or []) if x["id"] not in ids]
+
+    update = {
+        "id":            keeper_id,
+        "tag_ids":       union(keeper.get("tags"), loser.get("tags")),
+        "performer_ids": union(keeper.get("performers"), loser.get("performers")),
+    }
+    if keeper.get("rating100") is None and loser.get("rating100") is not None:
+        update["rating100"] = loser["rating100"]
+
+    mutation = """
+    mutation Update($input: SceneUpdateInput!) { sceneUpdate(input: $input) { id } }
+    """
+    try:
+        return _gql_errors(_stash_gql(mutation, {"input": update}))
+    except Exception as exc:
+        return str(exc)
+
+
+def _execute_delete_action(scene_id: str, delete_file: bool, merge_into):
+    """
+    Run an approved delete_scene action. Order matches the headset's direct mode:
+    shorten long filenames → destroy → merge into keeper, so a failed delete never
+    leaves the keeper half-merged. Returns (status, error, warning).
+    """
+    try:
+        scene = _fetch_scene_for_action(scene_id)
+    except Exception as exc:
+        return "failed", f"Could not read scene: {exc}", None
+    if not scene:
+        return "failed", f"Scene {scene_id} no longer exists", None
+
+    if delete_file:
+        err = _shorten_long_filenames(scene)
+        if err:
+            return "failed", err, None
+
+    ok, err = _destroy_scene(scene_id, delete_file)
+    if not ok:
+        if err and "too long" in err.lower():
+            err += (" (the folder path may be over the limit, or the share has a "
+                    "stricter name cap than 255 bytes)")
+        return "failed", err, None
+
+    if merge_into:
+        merr = _merge_metadata(merge_into, scene)
+        if merr:
+            return "approved", None, f"Deleted, but merging into scene {merge_into} failed: {merr}"
+    return "approved", None, None
+
+
+def _ensure_tag(name: str):
+    """Find a tag by exact name (case-insensitive) or create it. Returns its id."""
+    find = """
+    query FindTags($filter: FindFilterType, $tf: TagFilterType) {
+      findTags(filter: $filter, tag_filter: $tf) { tags { id name } }
+    }
+    """
+    payload = _stash_gql(find, {
+        "filter": {"per_page": -1},
+        "tf": {"name": {"value": name, "modifier": "EQUALS"}},
+    }, timeout=10)
+    err = _gql_errors(payload)
+    if err:
+        raise RuntimeError(err)
+    for t in ((payload.get("data") or {}).get("findTags") or {}).get("tags") or []:
+        if (t.get("name") or "").lower() == name.lower():
+            return t["id"]
+
+    create = """
+    mutation TagCreate($input: TagCreateInput!) { tagCreate(input: $input) { id } }
+    """
+    payload = _stash_gql(create, {"input": {"name": name}}, timeout=10)
+    err = _gql_errors(payload)
+    if err:
+        raise RuntimeError(err)
+    return payload["data"]["tagCreate"]["id"]
 
 
 # ---------------------------------------------------------------------------
@@ -838,7 +1016,9 @@ def revoke():
 #   id, type ("delete_scene"), scene_id, scene_title, studio, path, size,
 #   file_count, status ("pending"|"processing"|"approved"|"denied"|
 #   "cancelled"|"failed"), requested_at, requested_ts, resolved_at,
-#   resolved_ts, delete_file, error,
+#   resolved_ts, delete_file, error, warning,
+#   requested_delete_file (device intent: True/False, or None = admin decides),
+#   merge_into, merge_into_title (keeper that absorbs tags/performers on approval),
 #   requesters: [{token_id, device_name, reason, requested_at}]
 #
 # Several devices can request the same scene; that folds into one action
@@ -860,6 +1040,11 @@ def _action_for_device(a: dict, token_id: str) -> dict:
         "requested_at": (mine or {}).get("requested_at") or a["requested_at"],
         "resolved_at":  a.get("resolved_at") or "",
         "error":        a.get("error") or "",
+        "warning":      a.get("warning") or "",
+        # Plain bool/str, never null: Unity's JsonUtility can't read nulls into these.
+        "delete_file":  bool(a.get("delete_file") if a.get("delete_file") is not None
+                             else a.get("requested_delete_file")),
+        "merge_into":   a.get("merge_into") or "",
     }
 
 
@@ -887,11 +1072,17 @@ def action_request():
     a_type   = str(body.get("type", "delete_scene")).strip()
     scene_id = str(body.get("scene_id", "")).strip()
     reason   = str(body.get("reason") or "").strip()[:ACTION_REASON_MAX_LEN]
+    want_del = body.get("delete_file")
+    merge_to = str(body.get("merge_into") or "").strip()
 
     if a_type not in ACTION_TYPES:
         return jsonify({"error": f"Unsupported action type '{a_type}'"}), 400
     if not scene_id.isdigit():
         return jsonify({"error": "scene_id must be a numeric Stash scene id"}), 400
+    if want_del is not None and not isinstance(want_del, bool):
+        return jsonify({"error": "delete_file must be true, false or omitted"}), 400
+    if merge_to and (not merge_to.isdigit() or merge_to == scene_id):
+        return jsonify({"error": "merge_into must be a different numeric scene id"}), 400
 
     with state_lock:
         device_name = devices.get(token_id, {}).get("device_name", "Unknown device")
@@ -899,6 +1090,14 @@ def action_request():
                          if a["status"] in ("pending", "processing")
                          and a["type"] == a_type and a["scene_id"] == scene_id), None)
         if existing:
+            same_intent = (existing.get("requested_delete_file") == want_del
+                           and (existing.get("merge_into") or "") == merge_to)
+            if not same_intent:
+                return jsonify({
+                    "error": "This scene already has a pending request with different "
+                             "options. Cancel it first.",
+                    **_action_for_device(existing, token_id),
+                }), 409
             if not any(r["token_id"] == token_id for r in existing["requesters"]):
                 existing["requesters"].append({
                     "token_id": token_id, "device_name": device_name,
@@ -915,6 +1114,16 @@ def action_request():
         return jsonify({"error": "Could not reach Stash to verify the scene"}), 502
     if summary is None:
         return jsonify({"error": f"Scene {scene_id} not found"}), 404
+    merge_title = None
+    if merge_to:
+        try:
+            keeper = _fetch_scene_summary(merge_to)
+        except Exception as exc:
+            log.warning("Keeper lookup failed for merge request %s: %s", merge_to, exc)
+            return jsonify({"error": "Could not reach Stash to verify the keeper scene"}), 502
+        if keeper is None:
+            return jsonify({"error": f"Keeper scene {merge_to} not found"}), 404
+        merge_title = keeper["scene_title"]
 
     now = _now_iso()
     record = {
@@ -929,6 +1138,10 @@ def action_request():
         "resolved_ts":  None,
         "delete_file":  None,
         "error":        None,
+        "warning":      None,
+        "requested_delete_file": want_del,
+        "merge_into":       merge_to or None,
+        "merge_into_title": merge_title,
         "requesters":   [{
             "token_id": token_id, "device_name": device_name,
             "reason": reason, "requested_at": now,
@@ -939,8 +1152,10 @@ def action_request():
         actions[record["id"]] = record
         _save_actions()
 
-    log.info("Delete requested for scene %s ('%s') by '%s'",
-             scene_id, summary["scene_title"], device_name)
+    log.info("Delete requested for scene %s ('%s') by '%s'%s%s",
+             scene_id, summary["scene_title"], device_name,
+             "" if want_del is None else f" [delete_file={want_del}]",
+             f" [merge_into={merge_to}]" if merge_to else "")
     return jsonify({**_action_for_device(record, token_id), "duplicate": False})
 
 
@@ -986,6 +1201,26 @@ def action_cancel():
     return jsonify(result)
 
 
+# ── Duplicate manager helpers (device-token gated) ──────────────────────────
+
+@app.post("/duplicates/exclude-tag")
+def duplicates_exclude_tag():
+    """
+    Find or create the _DuplicateExclude tag. tagCreate isn't in the device
+    allowlist, so the sidecar creates this one fixed tag on the device's behalf;
+    tagging scenes with it then goes through sceneUpdate as usual.
+    """
+    token_id = _extract_token()
+    if not _validate_token(token_id):
+        return jsonify({"error": "Invalid or missing device token."}), 401
+    try:
+        tag_id = _ensure_tag(DUPLICATE_EXCLUDE_TAG)
+    except Exception as exc:
+        log.warning("Could not ensure %s tag: %s", DUPLICATE_EXCLUDE_TAG, exc)
+        return jsonify({"error": f"Could not create {DUPLICATE_EXCLUDE_TAG}: {exc}"}), 502
+    return jsonify({"id": tag_id, "name": DUPLICATE_EXCLUDE_TAG})
+
+
 # ── Pending actions: admin side ──────────────────────────────────────────────
 
 @app.get("/summary")
@@ -1019,8 +1254,11 @@ def resolve_actions():
     """
     Body: { "ids": ["…", …] | "all", "decision": "approve"|"deny",
             "delete_file": bool }
-    Approving a delete_scene calls Stash's sceneDestroy. Each action is
-    resolved independently; one failure doesn't block the rest.
+    Approving a delete_scene calls Stash's sceneDestroy (after shortening
+    over-long filenames), then merges into merge_into if the request named one.
+    delete_file here is only the default for requests that didn't state an
+    intent. Each action is resolved independently; one failure doesn't block
+    the rest.
     """
     body        = request.get_json(silent=True) or {}
     ids         = body.get("ids", [])
@@ -1048,25 +1286,29 @@ def resolve_actions():
         with state_lock:
             a = actions[action_id]
             scene_id, title = a["scene_id"], a["scene_title"]
+            wanted   = a.get("requested_delete_file")
+            this_del = delete_file if wanted is None else bool(wanted)
+            merge_to = a.get("merge_into")
 
+        warning = None
         if decision == "deny":
             status, err = "denied", None
         else:
-            ok, err = _destroy_scene(scene_id, delete_file)
-            status = "approved" if ok else "failed"
+            status, err, warning = _execute_delete_action(scene_id, this_del, merge_to)
 
         with state_lock:
             a = actions[action_id]
             a["status"]      = status
             a["error"]       = err
-            a["delete_file"] = delete_file if decision == "approve" else None
+            a["warning"]     = warning
+            a["delete_file"] = this_del if decision == "approve" else None
             a["resolved_at"] = _now_iso()
             a["resolved_ts"] = time.time()
             _save_actions()
 
-        log.info("Action %s (%s scene %s '%s') → %s%s", action_id, a["type"], scene_id,
-                 title, status, f" ({err})" if err else "")
-        results.append({"id": action_id, "status": status, "error": err})
+        log.info("Action %s (%s scene %s '%s') → %s%s%s", action_id, a["type"], scene_id,
+                 title, status, f" ({err})" if err else "", f" [warning: {warning}]" if warning else "")
+        results.append({"id": action_id, "status": status, "error": err, "warning": warning})
 
     return jsonify({"results": results})
 
@@ -1325,20 +1567,85 @@ def _pid_is_running(pid: int) -> bool:
     except PermissionError:
         return True
 
-def _check_already_running() -> bool:
-    if not PID_FILE.exists():
-        return False
+def _pid_is_sidecar(pid: int):
+    """True/False if we can tell whether `pid` is this script, None if we can't.
+
+    PIDs get reused: in Docker they are small, and /tmp (where the PID file
+    lives) survives a container restart, so after a restart the stale PID
+    often belongs to some unrelated process. Only Linux (/proc) can tell.
+    """
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
+        return "MRStashDeviceAuth_sidecar" in cmdline
+    except FileNotFoundError:
+        return False if Path("/proc/self").exists() else None
+    except OSError:
+        return None
+
+
+def _health_pid(port: int):
+    """PID reported by a sidecar answering /health on this port, else None."""
+    try:
+        resp = requests.get(f"http://127.0.0.1:{port}/health", timeout=2)
+        body = resp.json() if resp.ok else {}
+        if body.get("status") == "ok":
+            return body.get("pid", "?")
+    except Exception:
+        pass
+    return None
+
+
+def _check_already_running(port: int) -> bool:
+    """True only if a sidecar is actually answering on `port`.
+
+    A live PID in the PID file is not proof: it may be a reused PID, or a
+    sidecar that is hung. Clears whatever is in the way and returns False
+    when a new sidecar should be started.
+    """
+    pid = _health_pid(port)
+    if pid is not None:
+        log.info("Sidecar already running and healthy on :%d (PID %s). Exiting.", port, pid)
+        return True
+
     try:
         pid = int(PID_FILE.read_text().strip())
-    except ValueError:
+    except (FileNotFoundError, ValueError):
         PID_FILE.unlink(missing_ok=True)
         return False
-    if pid == os.getpid():
-        return False
-    if not _pid_is_running(pid):
+    if pid == os.getpid() or not _pid_is_running(pid):
         PID_FILE.unlink(missing_ok=True)
         return False
-    return True
+
+    ours = _pid_is_sidecar(pid)
+    if ours is False:
+        log.warning("Stale PID file: PID %d is not the sidecar (PID reused). Ignoring it.", pid)
+        PID_FILE.unlink(missing_ok=True)
+        return False
+
+    # Ours (or can't tell): it may still be starting up, so give it a moment.
+    for _ in range(5):
+        time.sleep(1)
+        if _health_pid(port) is not None:
+            log.info("Sidecar PID %d came up on :%d. Exiting.", pid, port)
+            return True
+
+    if ours:
+        log.warning("Sidecar PID %d is not answering on :%d. Terminating it.", pid, port)
+        try:
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(10):
+                time.sleep(0.5)
+                if not _pid_is_running(pid):
+                    break
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError) as exc:
+            log.warning("Could not terminate PID %d: %s", pid, exc)
+    else:
+        log.warning("PID %d is alive but not answering on :%d, and this OS can't tell "
+                    "whether it is the sidecar. Starting a new one anyway.", pid, port)
+    PID_FILE.unlink(missing_ok=True)
+    return False
 
 # ---------------------------------------------------------------------------
 # Config from Stash's stdin JSON
@@ -1436,9 +1743,7 @@ def main():
             os.dup2(devnull.fileno(), 0)
             sys.stdin = devnull
 
-        if _check_already_running():
-            log.info("Sidecar already running (PID %s). Exiting.",
-                      PID_FILE.read_text().strip())
+        if _check_already_running(_get_port(stash_input)):
             sys.exit(0)
 
         log.info("Spawning detached sidecar process…")
@@ -1482,6 +1787,9 @@ def main():
         server.serve_forever()
     except OSError as exc:
         log.error("FAILED to bind port %d: %s", port, exc)
+        raise
+    except SystemExit:
+        log.info("Sidecar PID %d shutting down.", os.getpid())
         raise
     except BaseException as exc:
         log.error("Unexpected error starting Flask: %s", exc, exc_info=True)
