@@ -29,3 +29,7 @@ settings:
     displayName: Sidecar Port
     description: Port the sidecar listens on. Must be exposed in docker-compose.yml. Default is 9997.
     type: NUMBER
+  block_device_lookups:
+    displayName: Block online look-ups from headsets
+    description: The headset's scene editor can ask Stash to look a scene up with Stash's own stash-boxes and scrapers. Stash then contacts those sites (fingerprints to a stash-box; title, URL or file name to a scraper's site). Turn this on to refuse those requests. The headset itself never contacts them.
+    type: BOOLEAN

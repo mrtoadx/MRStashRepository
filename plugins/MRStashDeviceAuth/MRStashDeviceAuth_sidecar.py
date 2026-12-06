@@ -948,6 +948,44 @@ def _mutation_root_fields(query: str):
     return fields
 
 
+# Fields that make Stash run a scraper or query a stash-box, i.e. contact
+# outside sites on the device's behalf (scrapeSingleScene, scrapeSceneURL, …).
+# listScrapers only reads Stash's own list and isn't matched.
+_SCRAPE_FIELD_RE = re.compile(r'^scrape[A-Z]')
+_PLUGIN_ID = "MRStashDeviceAuth"
+_settings_cache = {"at": 0.0, "value": {}}
+
+
+def _plugin_settings() -> dict:
+    """This plugin's settings from Stash, cached 30 s so a change applies without a restart."""
+    now = time.monotonic()
+    if now - _settings_cache["at"] < 30:
+        return _settings_cache["value"]
+    value = _settings_cache["value"]
+    try:
+        data = _stash_gql("query { configuration { plugins } }", {}, timeout=10)
+        value = (((data.get("data") or {}).get("configuration") or {}).get("plugins") or {}).get(_PLUGIN_ID) or {}
+    except Exception as exc:
+        log.warning("Could not read plugin settings: %s", exc)
+    _settings_cache.update(at=now, value=value)
+    return value
+
+
+def _scrape_fields(raw_body: bytes):
+    """Names of scraper/stash-box fields anywhere in the request (fragments included)."""
+    try:
+        body = json.loads(raw_body or b"{}")
+    except Exception:
+        return []
+    ops = body if isinstance(body, list) else [body]
+    found = []
+    for op in ops:
+        if isinstance(op, dict):
+            q = _GQL_STRIP_RE.sub('""', str(op.get("query", "")))
+            found += [t for t in _GQL_TOKEN_RE.findall(q) if _SCRAPE_FIELD_RE.match(t)]
+    return found
+
+
 def _disallowed_mutations(raw_body: bytes):
     """Names of root mutation fields in the request that aren't allowlisted."""
     try:
@@ -1793,6 +1831,14 @@ def graphql_proxy():
             "error": f"Mutation not permitted from devices: {', '.join(blocked)}. "
                      "Destructive actions must be requested via /actions/request.",
         }), 403
+
+    scrapes = _scrape_fields(request.get_data())
+    if scrapes and _plugin_settings().get("block_device_lookups"):
+        with state_lock:
+            name = devices.get(token_id, {}).get("device_name", "?")
+        log.info("Refused online look-up %s from device '%s' (block_device_lookups is on)", scrapes, name)
+        return jsonify({"error": "Online look-ups from headsets are turned off in the MRStashDeviceAuth "
+                                 "plugin settings."}), 403
 
     headers = {
         "Content-Type": "application/json",
