@@ -51,6 +51,7 @@ Endpoints
     GET  /actions/mine[?scene_id=]  This device's requests + their status
     POST /actions/cancel            Withdraw this device's pending request {id}
     POST /duplicates/exclude-tag    Find or create the _DuplicateExclude tag → {id, name}
+    POST /library/scan              Start a Stash library scan (saved Scan defaults) → {job_id, already_running}
 
   Admin-secret gated:
     GET  /summary                   {pending_pairings, pending_actions}
@@ -189,6 +190,9 @@ ACTION_REASON_MAX_LEN = 280
 DUPLICATE_EXCLUDE_TAG = "_DuplicateExclude"
 DELETE_SUFFIX         = ".delete"   # Stash soft-deletes by renaming to "<name>.delete"
 MAX_NAME_BYTES        = 255         # ext4/xfs/apfs; SMB/eCryptfs can be lower
+
+# Library scan requests from headsets (/library/scan)
+LIBRARY_SCAN_COOLDOWN = 60          # seconds between scans a device may start
 
 # GraphQL mutations a headset may run through /graphql. Everything else is
 # rejected with 403 — destructive operations (sceneDestroy, deleteFiles,
@@ -1265,6 +1269,96 @@ def duplicates_exclude_tag():
         log.warning("Could not ensure %s tag: %s", DUPLICATE_EXCLUDE_TAG, exc)
         return jsonify({"error": f"Could not create {DUPLICATE_EXCLUDE_TAG}: {exc}"}), 502
     return jsonify({"id": tag_id, "name": DUPLICATE_EXCLUDE_TAG})
+
+
+# ── Library scan (device-token gated) ────────────────────────────────────────
+
+# Options of Stash's "Scan" task (Settings → Tasks → Scan). Older Stash builds
+# lack some of them; _scan_defaults drops whichever ones the server rejects.
+_SCAN_OPTION_FIELDS = (
+    "scanGenerateCovers", "scanGeneratePreviews", "scanGenerateImagePreviews",
+    "scanGenerateSprites", "scanGeneratePhashes", "scanGenerateThumbnails",
+    "scanGenerateClipPreviews",
+)
+_last_scan_request = 0.0
+
+
+def _scan_defaults() -> dict:
+    """
+    The scan options saved in Stash's UI, so a headset-requested scan does what
+    pressing Scan in Stash does (including phash generation, which the
+    duplicate finder needs). Falls back to {} (plain scan) if none are saved.
+    """
+    fields = list(_SCAN_OPTION_FIELDS)
+    while fields:
+        payload = _stash_gql(
+            "query { configuration { defaults { scan { %s } } } }" % " ".join(fields), {}, timeout=10)
+        errors = payload.get("errors") or []
+        if not errors:
+            data = payload.get("data") or {}
+            scan = ((data.get("configuration") or {}).get("defaults") or {}).get("scan") or {}
+            return {k: v for k, v in scan.items() if v is not None}
+        unknown = [f for f in fields if any(f in (e.get("message") or "") for e in errors)]
+        if not unknown:
+            log.warning("Could not read Stash scan defaults: %s", errors[0].get("message"))
+            return {}
+        fields = [f for f in fields if f not in unknown]
+    return {}
+
+
+def _running_scan_job():
+    """Id of a queued or running scan job, else None."""
+    payload = _stash_gql("query { jobQueue { id status description } }", {}, timeout=10)
+    for job in (payload.get("data") or {}).get("jobQueue") or []:
+        if (job.get("status") in ("READY", "RUNNING")
+                and "scan" in (job.get("description") or "").lower()):
+            return job.get("id")
+    return None
+
+
+@app.post("/library/scan")
+def library_scan():
+    """
+    Ask Stash to scan its library for new and changed files. metadataScan isn't
+    in the device allowlist (it takes arbitrary paths and generation options),
+    so the sidecar runs it with Stash's own saved defaults. Rate-limited, and a
+    no-op when a scan is already queued or running.
+    Returns {"job_id": "...", "already_running": bool}.
+    """
+    global _last_scan_request
+    token_id = _extract_token()
+    if not _validate_token(token_id):
+        return jsonify({"error": "Invalid or missing device token."}), 401
+    with state_lock:
+        name = devices.get(token_id, {}).get("device_name", "?")
+
+    try:
+        running = _running_scan_job()
+        if running:
+            return jsonify({"job_id": running, "already_running": True})
+
+        with state_lock:
+            wait = LIBRARY_SCAN_COOLDOWN - (time.time() - _last_scan_request)
+            if wait > 0:
+                return jsonify({"error": f"A scan was just requested. Try again in {int(wait) + 1} s."}), 429
+            _last_scan_request = time.time()
+
+        payload = _stash_gql(
+            "mutation Scan($input: ScanMetadataInput!) { metadataScan(input: $input) }",
+            {"input": _scan_defaults()})
+    except Exception as exc:
+        log.warning("Library scan request from '%s' failed: %s", name, exc)
+        return jsonify({"error": f"Could not reach Stash: {exc}"}), 502
+
+    errors = payload.get("errors") or []
+    if errors:
+        msg = errors[0].get("message") or "Unknown GraphQL error"
+        log.warning("Library scan request from '%s' rejected by Stash: %s", name, msg)
+        return jsonify({"error": msg}), 502
+
+    job_id = (payload.get("data") or {}).get("metadataScan")
+    log.info("Library scan requested by device '%s' (job %s)", name, job_id)
+    return jsonify({"job_id": job_id, "already_running": False})
 
 
 # ── Pending actions: admin side ──────────────────────────────────────────────
