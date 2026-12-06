@@ -51,6 +51,7 @@ Endpoints
     GET  /actions/mine[?scene_id=]  This device's requests + their status
     POST /actions/cancel            Withdraw this device's pending request {id}
     POST /duplicates/exclude-tag    Find or create the _DuplicateExclude tag → {id, name}
+    POST /favorites/tag             Find or create the Favorite tag → {id, name}
     POST /library/scan              Start a Stash library scan (saved Scan defaults) → {job_id, already_running}
 
   Admin-secret gated:
@@ -188,6 +189,7 @@ ACTION_REASON_MAX_LEN = 280
 
 # Duplicate-manager support
 DUPLICATE_EXCLUDE_TAG = "_DuplicateExclude"
+FAVORITE_TAG          = "Favorite"   # scene favorites (heart) are this tag
 DELETE_SUFFIX         = ".delete"   # Stash soft-deletes by renaming to "<name>.delete"
 MAX_NAME_BYTES        = 255         # ext4/xfs/apfs; SMB/eCryptfs can be lower
 
@@ -1269,6 +1271,25 @@ def duplicates_exclude_tag():
         log.warning("Could not ensure %s tag: %s", DUPLICATE_EXCLUDE_TAG, exc)
         return jsonify({"error": f"Could not create {DUPLICATE_EXCLUDE_TAG}: {exc}"}), 502
     return jsonify({"id": tag_id, "name": DUPLICATE_EXCLUDE_TAG})
+
+
+@app.post("/favorites/tag")
+def favorites_tag():
+    """
+    Find or create the Favorite tag. A headset favorites a scene by adding this
+    tag through sceneUpdate; tagCreate isn't in the device allowlist, so the
+    sidecar creates this one fixed tag on the device's behalf. An existing tag
+    of the same name (any case) is reused.
+    """
+    token_id = _extract_token()
+    if not _validate_token(token_id):
+        return jsonify({"error": "Invalid or missing device token."}), 401
+    try:
+        tag_id = _ensure_tag(FAVORITE_TAG)
+    except Exception as exc:
+        log.warning("Could not ensure %s tag: %s", FAVORITE_TAG, exc)
+        return jsonify({"error": f"Could not create {FAVORITE_TAG}: {exc}"}), 502
+    return jsonify({"id": tag_id, "name": FAVORITE_TAG})
 
 
 # ── Library scan (device-token gated) ────────────────────────────────────────
