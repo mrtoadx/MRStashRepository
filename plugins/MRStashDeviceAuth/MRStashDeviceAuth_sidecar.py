@@ -55,6 +55,7 @@ Endpoints
     POST /actions/cancel            Withdraw this device's pending request {id}
     POST /duplicates/exclude-tag    Find or create the _DuplicateExclude tag → {id, name}
     POST /favorites/tag             Find or create the Favorite tag → {id, name}
+    POST /display-mode/tag          Find or create one VR format tag {name} (VR180, VR180TB, …) → {id, name}
     POST /library/scan              Start a Stash library scan (saved Scan defaults) → {job_id, already_running}
 
   Admin-secret gated:
@@ -193,6 +194,10 @@ ACTION_REASON_MAX_LEN = 280
 # Duplicate-manager support
 DUPLICATE_EXCLUDE_TAG = "_DuplicateExclude"
 FAVORITE_TAG          = "Favorite"   # scene favorites (heart) are this tag
+# VR format tags the headset saves from the interstitial's display-mode dropdown.
+# Only these names can be created through /display-mode/tag. Keep in step with
+# SceneDisplayTags.cs in MRStash.
+DISPLAY_MODE_TAGS     = ("VR180", "VR180TB", "VR180Fisheye", "VR360", "VR360TB", "VR360Mono", "Flat")
 DELETE_SUFFIX         = ".delete"   # Stash soft-deletes by renaming to "<name>.delete"
 MAX_NAME_BYTES        = 255         # ext4/xfs/apfs; SMB/eCryptfs can be lower
 
@@ -1625,6 +1630,32 @@ def favorites_tag():
         log.warning("Could not ensure %s tag: %s", FAVORITE_TAG, exc)
         return jsonify({"error": f"Could not create {FAVORITE_TAG}: {exc}"}), 502
     return jsonify({"id": tag_id, "name": FAVORITE_TAG})
+
+
+@app.post("/display-mode/tag")
+def display_mode_tag():
+    """
+    Find or create one of the VR format tags (DISPLAY_MODE_TAGS). The headset
+    saves a scene's VR type by tagging it through sceneUpdate; tagCreate isn't
+    in the device allowlist, so the sidecar creates these fixed names on the
+    device's behalf. Any other name is refused. An existing tag of the same
+    name (any case) is reused.
+    """
+    token_id = _extract_token()
+    if not _validate_token(token_id):
+        return jsonify({"error": "Invalid or missing device token."}), 401
+    body = request.get_json(silent=True) or {}
+    wanted = str(body.get("name") or "").strip()
+    name = next((n for n in DISPLAY_MODE_TAGS if n.lower() == wanted.lower()), None)
+    if name is None:
+        return jsonify({"error": f"Not a VR format tag: {wanted!r}",
+                        "allowed": list(DISPLAY_MODE_TAGS)}), 400
+    try:
+        tag_id = _ensure_tag(name)
+    except Exception as exc:
+        log.warning("Could not ensure %s tag: %s", name, exc)
+        return jsonify({"error": f"Could not create {name}: {exc}"}), 502
+    return jsonify({"id": tag_id, "name": name})
 
 
 # ── Library scan (device-token gated) ────────────────────────────────────────
