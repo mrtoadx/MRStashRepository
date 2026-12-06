@@ -455,6 +455,8 @@
             font-size: 0.68rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
             padding: 0.15rem 0.5rem; border-radius: 4px; flex-shrink: 0;
         }
+        .sda-changes { margin: 6px 0 0; padding-left: 18px; font-size: 12px; opacity: .9; }
+        .sda-changes li { margin: 1px 0; word-break: break-word; }
         .sda-pill.approved  { background: rgba(74,222,128,.12); color: #4ade80; }
         .sda-pill.denied, .sda-pill.cancelled { background: #2a2a38; color: #a1a1aa; }
         .sda-pill.failed    { background: rgba(224,108,117,.15); color: #e06c75; }
@@ -611,14 +613,17 @@
             if (!ids.length) return;
             if (decision === "approve") {
                 const chosen  = actionsList.filter((a) => ids.includes(a.id));
-                const nDelete = chosen.filter(effectiveDeleteFile).length;
-                const nRemove = chosen.length - nDelete;
-                const nMerge  = chosen.filter((a) => a.merge_into).length;
+                const deletes = chosen.filter((a) => a.type !== "update_scene");
+                const nDelete = deletes.filter(effectiveDeleteFile).length;
+                const nRemove = deletes.length - nDelete;
+                const nMerge  = deletes.filter((a) => a.merge_into).length;
+                const nEdit   = chosen.length - deletes.length;
                 const sc = (n) => `${n} scene${n === 1 ? "" : "s"}`;
                 const lines = [];
                 if (nDelete) lines.push(`• Delete ${sc(nDelete)} from Stash AND permanently delete the file(s) from disk. This cannot be undone.`);
                 if (nRemove) lines.push(`• Remove ${sc(nRemove)} from the Stash library. Files stay on disk; a rescan will re-import them.`);
                 if (nMerge)  lines.push(`• Merge tags/performers of ${sc(nMerge)} into the kept copy.`);
+                if (nEdit)   lines.push(`• Apply ${nEdit} metadata edit${nEdit === 1 ? "" : "s"} (new studios/performers/groups/tags they name are created).`);
                 if (!confirm(`Approve?\n\n${lines.join("\n")}`)) return;
             }
             setResolving(true);
@@ -654,6 +659,7 @@
 
         function actionCard(a) {
             const isSel = selected.has(a.id);
+            const isEdit = a.type === "update_scene";
             const who   = (a.requesters || []).map((r) => r.device_name).join(", ") || "unknown";
             const reasons = (a.requesters || []).filter((r) => r.reason);
             return ce("div", {
@@ -670,7 +676,7 @@
                 ),
                 ce("div", { className: "sda-card-info" },
                     ce("strong", null,
-                        "🗑 ",
+                        isEdit ? "✏️ " : "🗑 ",
                         ce("a", {
                             href: `/scenes/${a.scene_id}`, target: "_blank", rel: "noopener",
                             onClick: (e) => e.stopPropagation(),
@@ -682,7 +688,9 @@
                             .filter(Boolean).join(" · ")
                     ),
                     a.path && ce("div", { className: "sda-path", title: a.path }, a.path),
-                    ce("div", { className: "sda-intent" },
+                    isEdit && ce("ul", { className: "sda-changes" },
+                        (a.changes || []).map((line, i) => ce("li", { key: i }, line))),
+                    !isEdit && ce("div", { className: "sda-intent" },
                         a.requested_delete_file === true
                             ? ce("span", { className: "danger" }, "Requested: delete file from disk")
                         : a.requested_delete_file === false
@@ -701,7 +709,7 @@
                     ? ce("span", { className: "sda-pill" }, "Working…")
                     : ce("div", { className: "sda-actions", onClick: (e) => e.stopPropagation() },
                         ce("button", {
-                            className: "sda-btn sda-btn-danger", disabled: resolving,
+                            className: `sda-btn ${isEdit ? "sda-btn-approve" : "sda-btn-danger"}`, disabled: resolving,
                             onClick: () => resolve([a.id], "approve"),
                         }, "Approve"),
                         ce("button", {
@@ -715,7 +723,8 @@
         function resolvedCard(a) {
             const who = (a.requesters || []).map((r) => r.device_name).join(", ");
             const detail = a.status === "approved"
-                ? (a.delete_file ? "Scene + file deleted" : "Removed from library (file kept)")
+                ? (a.type === "update_scene" ? "Edit applied"
+                   : a.delete_file ? "Scene + file deleted" : "Removed from library (file kept)")
                 : a.status === "failed" ? `Error: ${a.error}` : null;
             return ce("div", { key: a.id, className: "sda-card" },
                 ce("div", { className: "sda-card-info" },
@@ -765,7 +774,7 @@
                     }, `Deny${selIds.length ? ` (${selIds.length})` : ""}`)
                 ),
                 ce("div", { key: "pl", className: "sda-section-label" },
-                    `⏳ Delete Requests${pendingActions.length ? ` (${pendingActions.length})` : ""}`),
+                    `⏳ Requests${pendingActions.length ? ` (${pendingActions.length})` : ""}`),
                 loading ? ce("div", { key: "ld", className: "sda-empty" }, "Loading…") :
                 pendingActions.length === 0
                     ? ce("div", { key: "em", className: "sda-empty" }, "Nothing waiting for review.")

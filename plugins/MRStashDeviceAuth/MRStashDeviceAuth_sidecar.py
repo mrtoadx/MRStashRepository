@@ -49,6 +49,9 @@ Endpoints
                                     = admin decides), merge_into (keeper scene id: its
                                     tags/performers/rating absorb this scene's after delete)
     GET  /actions/mine[?scene_id=]  This device's requests + their status
+                                    or {type:"update_scene", scene_id, edit:{…}}: a metadata edit
+                                    (title, details, date, code, studio, performers, groups,
+                                    tags; new names are created on approval). See _parse_edit.
     POST /actions/cancel            Withdraw this device's pending request {id}
     POST /duplicates/exclude-tag    Find or create the _DuplicateExclude tag → {id, name}
     POST /favorites/tag             Find or create the Favorite tag → {id, name}
@@ -183,7 +186,7 @@ CODE_HASH      = _file_hash(SELF_FILE)
 PLUGIN_VERSION = _plugin_version()
 
 # Pending-action queue
-ACTION_TYPES          = {"delete_scene"}
+ACTION_TYPES          = {"delete_scene", "update_scene"}
 ACTION_HISTORY_DAYS   = 30          # resolved actions older than this are pruned
 ACTION_REASON_MAX_LEN = 280
 
@@ -673,6 +676,222 @@ def _ensure_tag(name: str):
 
 
 # ---------------------------------------------------------------------------
+# Scene metadata edits (update_scene actions)
+# ---------------------------------------------------------------------------
+#
+# The device sends one whole edit; only the fields it includes change.
+#   title, details, code: string ("" clears)      date: "YYYY-MM-DD" or ""
+#   studio:     {"id": "12", "name": "…"} | {"name": "New Studio"} | null (clear)
+#   performers, groups, tags: the full new list, each {"id", "name"} or {"name"} (new)
+# Names without an id are found by exact name (case-insensitive) or created when
+# the admin approves; nothing is created before that.
+
+EDIT_TEXT_FIELDS = {"title": 500, "details": 20000, "code": 200, "date": 10}
+EDIT_LIST_FIELDS = {"performers": "performer", "groups": "group", "tags": "tag"}
+EDIT_NAME_MAX    = 200
+EDIT_LIST_MAX    = 200
+_DATE_RE         = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_ref(v, what: str):
+    """{"id","name"} | {"name"} → normalized dict, or raises ValueError."""
+    if not isinstance(v, dict):
+        raise ValueError(f"{what} entries must be objects")
+    ref_id = str(v.get("id") or "").strip()
+    name   = str(v.get("name") or "").strip()[:EDIT_NAME_MAX]
+    if ref_id and not ref_id.isdigit():
+        raise ValueError(f"{what} id must be numeric")
+    if not ref_id and not name:
+        raise ValueError(f"{what} entries need an id or a name")
+    return {"id": ref_id, "name": name} if ref_id else {"name": name}
+
+
+def _parse_edit(raw):
+    """Validate a device edit. Returns (edit, error)."""
+    if not isinstance(raw, dict):
+        return None, "edit must be an object"
+    edit = {}
+    try:
+        for f, max_len in EDIT_TEXT_FIELDS.items():
+            if f not in raw:
+                continue
+            v = raw[f]
+            if v is None:
+                v = ""
+            if not isinstance(v, str):
+                raise ValueError(f"{f} must be a string")
+            v = v.strip()
+            if len(v) > max_len:
+                raise ValueError(f"{f} is too long")
+            if f == "date" and v and not _DATE_RE.match(v):
+                raise ValueError("date must be YYYY-MM-DD")
+            edit[f] = v
+        if "studio" in raw:
+            edit["studio"] = None if raw["studio"] is None else _parse_ref(raw["studio"], "studio")
+        for f in EDIT_LIST_FIELDS:
+            if f not in raw:
+                continue
+            items = raw[f]
+            if not isinstance(items, list) or len(items) > EDIT_LIST_MAX:
+                raise ValueError(f"{f} must be a list (at most {EDIT_LIST_MAX})")
+            refs, seen = [], set()
+            for item in items:
+                r = _parse_ref(item, f)
+                key = r.get("id") or "n:" + r["name"].lower()
+                if key not in seen:
+                    seen.add(key)
+                    refs.append(r)
+            edit[f] = refs
+    except ValueError as exc:
+        return None, str(exc)
+    if not edit:
+        return None, "edit has no fields"
+    return edit, None
+
+
+def _fetch_scene_metadata(scene_id: str):
+    query = """
+    query FindScene($id: ID!) {
+      findScene(id: $id) {
+        id title details date code
+        studio { id name }
+        performers { id name }
+        groups { group { id name } }
+        tags { id name }
+        files { basename }
+      }
+    }
+    """
+    payload = _stash_gql(query, {"id": scene_id}, timeout=15)
+    err = _gql_errors(payload)
+    if err:
+        raise RuntimeError(err)
+    return (payload.get("data") or {}).get("findScene")
+
+
+def _ref_label(r) -> str:
+    if r is None:
+        return "(none)"
+    return r["name"] + ("" if r.get("id") else " (new)") if r.get("name") else f"#{r.get('id')}"
+
+
+def _describe_edit(edit: dict, current: dict) -> list:
+    """Human-readable "field: before → after" lines for the admin and the device."""
+    lines = []
+    for f in EDIT_TEXT_FIELDS:
+        if f not in edit:
+            continue
+        before, after = (current.get(f) or ""), edit[f]
+        if before == after:
+            continue
+        short = lambda t: (t[:80] + "…") if len(t) > 80 else (t or "(empty)")
+        lines.append(f"{f.capitalize()}: {short(before)} → {short(after)}")
+    if "studio" in edit:
+        before, after = (current.get("studio") or {}), edit["studio"]
+        same = (after is None and not before) or \
+               (after is not None and after.get("id") and after["id"] == before.get("id"))
+        if not same:
+            lines.append(f"Studio: {before.get('name') or '(none)'} → {_ref_label(after)}")
+    for f in EDIT_LIST_FIELDS:
+        if f not in edit:
+            continue
+        cur = current.get(f) or []
+        if f == "groups":
+            cur = [g.get("group") or {} for g in cur]
+        cur_ids = {c.get("id") for c in cur}
+        new_ids = {r.get("id") for r in edit[f] if r.get("id")}
+        added   = [_ref_label(r) for r in edit[f] if not r.get("id") or r["id"] not in cur_ids]
+        removed = [c.get("name") or f"#{c.get('id')}" for c in cur if c.get("id") not in new_ids]
+        if added:
+            lines.append(f"{f.capitalize()} +: {', '.join(added)}")
+        if removed:
+            lines.append(f"{f.capitalize()} −: {', '.join(removed)}")
+    return lines
+
+
+_ENTITY_GQL = {
+    # kind: (find query field, filter arg type, filter arg name, result list key, create mutation)
+    "studio":    ("findStudios",    "StudioFilterType",    "studio_filter",    "studios",    "studioCreate",    "StudioCreateInput"),
+    "performer": ("findPerformers", "PerformerFilterType", "performer_filter", "performers", "performerCreate", "PerformerCreateInput"),
+    "group":     ("findGroups",     "GroupFilterType",     "group_filter",     "groups",     "groupCreate",     "GroupCreateInput"),
+    "tag":       ("findTags",       "TagFilterType",       "tag_filter",       "tags",       "tagCreate",       "TagCreateInput"),
+}
+
+
+def _ensure_entity(kind: str, name: str):
+    """Find a studio/performer/group/tag by exact name (case-insensitive) or create it. Returns (id, created)."""
+    find_f, ftype, farg, key, create_f, ctype = _ENTITY_GQL[kind]
+    find = f"""
+    query Find($filter: FindFilterType, $ef: {ftype}) {{
+      {find_f}(filter: $filter, {farg}: $ef) {{ {key} {{ id name }} }}
+    }}
+    """
+    payload = _stash_gql(find, {"filter": {"per_page": -1},
+                                "ef": {"name": {"value": name, "modifier": "EQUALS"}}}, timeout=15)
+    err = _gql_errors(payload)
+    if err:
+        raise RuntimeError(err)
+    for e in ((payload.get("data") or {}).get(find_f) or {}).get(key) or []:
+        if (e.get("name") or "").lower() == name.lower():
+            return e["id"], False
+    create = f"""
+    mutation Create($input: {ctype}!) {{ {create_f}(input: $input) {{ id }} }}
+    """
+    payload = _stash_gql(create, {"input": {"name": name}}, timeout=15)
+    err = _gql_errors(payload)
+    if err:
+        raise RuntimeError(f"Creating {kind} '{name}' failed: {err}")
+    return payload["data"][create_f]["id"], True
+
+
+def _execute_update_action(scene_id: str, edit: dict):
+    """Run an approved update_scene action. Returns (status, error, warning)."""
+    try:
+        if not _fetch_scene_for_action(scene_id):
+            return "failed", f"Scene {scene_id} no longer exists", None
+    except Exception as exc:
+        return "failed", f"Could not read scene: {exc}", None
+
+    created = []
+
+    def resolve(kind, ref):
+        if ref.get("id"):
+            return ref["id"]
+        eid, was_created = _ensure_entity(kind, ref["name"])
+        if was_created:
+            created.append(f"{kind} '{ref['name']}'")
+        return eid
+
+    update = {"id": scene_id}
+    try:
+        for f in EDIT_TEXT_FIELDS:
+            if f in edit:
+                update[f] = edit[f] if (edit[f] or f != "date") else None
+        if "studio" in edit:
+            update["studio_id"] = None if edit["studio"] is None else resolve("studio", edit["studio"])
+        if "performers" in edit:
+            update["performer_ids"] = [resolve("performer", r) for r in edit["performers"]]
+        if "tags" in edit:
+            update["tag_ids"] = [resolve("tag", r) for r in edit["tags"]]
+        if "groups" in edit:
+            update["groups"] = [{"group_id": resolve("group", r)} for r in edit["groups"]]
+    except Exception as exc:
+        warn = f"Created before the failure: {', '.join(created)}" if created else None
+        return "failed", str(exc), warn
+
+    mutation = """
+    mutation Update($input: SceneUpdateInput!) { sceneUpdate(input: $input) { id } }
+    """
+    try:
+        err = _gql_errors(_stash_gql(mutation, {"input": update}))
+    except Exception as exc:
+        err = str(exc)
+    if err:
+        return "failed", err, (f"Created: {', '.join(created)}" if created else None)
+    return "approved", None, (f"Created {', '.join(created)}" if created else None)
+
+
+# ---------------------------------------------------------------------------
 # GraphQL mutation filter (device proxy)
 # ---------------------------------------------------------------------------
 
@@ -1097,6 +1316,10 @@ def _action_for_device(a: dict, token_id: str) -> dict:
         "delete_file":  bool(a.get("delete_file") if a.get("delete_file") is not None
                              else a.get("requested_delete_file")),
         "merge_into":   a.get("merge_into") or "",
+        # update_scene: the change lines (one per line) and the edit itself, as JSON text
+        # so the headset can re-show what it asked for.
+        "changes":      "\n".join(a.get("changes") or []),
+        "edit_json":    json.dumps(a["edit"]) if a.get("edit") else "",
     }
 
 
@@ -1131,6 +1354,8 @@ def action_request():
         return jsonify({"error": f"Unsupported action type '{a_type}'"}), 400
     if not scene_id.isdigit():
         return jsonify({"error": "scene_id must be a numeric Stash scene id"}), 400
+    if a_type == "update_scene":
+        return _request_update(token_id, scene_id, reason, body.get("edit"))
     if want_del is not None and not isinstance(want_del, bool):
         return jsonify({"error": "delete_file must be true, false or omitted"}), 400
     if merge_to and (not merge_to.isdigit() or merge_to == scene_id):
@@ -1209,6 +1434,78 @@ def action_request():
              "" if want_del is None else f" [delete_file={want_del}]",
              f" [merge_into={merge_to}]" if merge_to else "")
     return jsonify({**_action_for_device(record, token_id), "duplicate": False})
+
+
+def _request_update(token_id: str, scene_id: str, reason: str, raw_edit):
+    """
+    Queue a metadata edit. One pending edit per scene per device: sending another
+    replaces it (the headset always sends the whole edit it wants).
+    """
+    edit, err = _parse_edit(raw_edit)
+    if err:
+        return jsonify({"error": err}), 400
+    try:
+        current = _fetch_scene_metadata(scene_id)
+    except Exception as exc:
+        log.warning("Scene lookup failed for edit request %s: %s", scene_id, exc)
+        return jsonify({"error": "Could not reach Stash to verify the scene"}), 502
+    if not current:
+        return jsonify({"error": f"Scene {scene_id} not found"}), 404
+    changes = _describe_edit(edit, current)
+    if not changes:
+        return jsonify({"error": "Nothing would change"}), 400
+
+    basename = ((current.get("files") or [{}])[0] or {}).get("basename")
+    title = current.get("title") or basename or f"Scene {scene_id}"
+    now = _now_iso()
+    with state_lock:
+        device_name = devices.get(token_id, {}).get("device_name", "Unknown device")
+        existing = next((a for a in actions.values()
+                         if a["status"] == "pending" and a["type"] == "update_scene"
+                         and a["scene_id"] == scene_id
+                         and any(r["token_id"] == token_id for r in a["requesters"])), None)
+        if existing:
+            existing.update({"edit": edit, "changes": changes, "scene_title": title,
+                             "requested_at": now, "requested_ts": time.time()})
+            for r in existing["requesters"]:
+                if r["token_id"] == token_id:
+                    r["requested_at"], r["reason"] = now, reason
+            record, replaced = existing, True
+        else:
+            record = {
+                "id":           uuid.uuid4().hex[:12],
+                "type":         "update_scene",
+                "scene_id":     scene_id,
+                "scene_title":  title,
+                "studio":       (current.get("studio") or {}).get("name"),
+                "path":         None,
+                "size":         0,
+                "file_count":   len(current.get("files") or []),
+                "status":       "pending",
+                "requested_at": now,
+                "requested_ts": time.time(),
+                "resolved_at":  None,
+                "resolved_ts":  None,
+                "delete_file":  None,
+                "error":        None,
+                "warning":      None,
+                "requested_delete_file": None,
+                "merge_into":       None,
+                "merge_into_title": None,
+                "edit":         edit,
+                "changes":      changes,
+                "requesters":   [{"token_id": token_id, "device_name": device_name,
+                                  "reason": reason, "requested_at": now}],
+            }
+            _prune_actions()
+            actions[record["id"]] = record
+            replaced = False
+        _save_actions()
+        result = _action_for_device(record, token_id)
+
+    log.info("Edit %s for scene %s ('%s') by '%s': %s", "updated" if replaced else "requested",
+             scene_id, title, device_name, "; ".join(changes))
+    return jsonify({**result, "duplicate": replaced})
 
 
 @app.get("/actions/mine")
@@ -1450,10 +1747,15 @@ def resolve_actions():
             wanted   = a.get("requested_delete_file")
             this_del = delete_file if wanted is None else bool(wanted)
             merge_to = a.get("merge_into")
+            a_type   = a["type"]
+            edit     = a.get("edit")
 
         warning = None
         if decision == "deny":
             status, err = "denied", None
+        elif a_type == "update_scene":
+            status, err, warning = _execute_update_action(scene_id, edit or {})
+            this_del = None
         else:
             status, err, warning = _execute_delete_action(scene_id, this_del, merge_to)
 
@@ -1462,7 +1764,7 @@ def resolve_actions():
             a["status"]      = status
             a["error"]       = err
             a["warning"]     = warning
-            a["delete_file"] = this_del if decision == "approve" else None
+            a["delete_file"] = this_del if decision == "approve" and a_type == "delete_scene" else None
             a["resolved_at"] = _now_iso()
             a["resolved_ts"] = time.time()
             _save_actions()
