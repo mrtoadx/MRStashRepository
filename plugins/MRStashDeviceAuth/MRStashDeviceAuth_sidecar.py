@@ -652,6 +652,14 @@ def _execute_delete_action(scene_id: str, delete_file: bool, merge_into):
     return "approved", None, None
 
 
+class TagAliasConflict(RuntimeError):
+    """The tag name is already an alias of another Stash tag, so Stash won't create it."""
+    def __init__(self, name: str, other: str):
+        self.name, self.other = name, other
+        super().__init__(f'"{name}" is an alias of the Stash tag "{other}". Remove that alias in Stash '
+                         f'(Tags > {other} > Edit) and try again.')
+
+
 def _ensure_tag(name: str):
     """Find a tag by exact name (case-insensitive) or create it. Returns its id."""
     find = """
@@ -669,6 +677,17 @@ def _ensure_tag(name: str):
     for t in ((payload.get("data") or {}).get("findTags") or {}).get("tags") or []:
         if (t.get("name") or "").lower() == name.lower():
             return t["id"]
+
+    # Stash refuses a new tag whose name is another tag's alias ("name 'X' is used as
+    # alias for 'Y'"). Say which tag, so the admin knows what to change. The aliased tag
+    # isn't reused: it's usually a broader one (e.g. "VR"), and would mean something else.
+    payload = _stash_gql(find, {
+        "filter": {"per_page": -1},
+        "tf": {"aliases": {"value": name, "modifier": "EQUALS"}},
+    }, timeout=10)
+    if not _gql_errors(payload):
+        for t in ((payload.get("data") or {}).get("findTags") or {}).get("tags") or []:
+            raise TagAliasConflict(name, t.get("name") or t.get("id"))
 
     create = """
     mutation TagCreate($input: TagCreateInput!) { tagCreate(input: $input) { id } }
@@ -1607,6 +1626,9 @@ def duplicates_exclude_tag():
         return jsonify({"error": "Invalid or missing device token."}), 401
     try:
         tag_id = _ensure_tag(DUPLICATE_EXCLUDE_TAG)
+    except TagAliasConflict as exc:
+        log.warning("Could not create %s tag: %s", DUPLICATE_EXCLUDE_TAG, exc)
+        return jsonify({"error": str(exc), "alias_of": exc.other}), 409
     except Exception as exc:
         log.warning("Could not ensure %s tag: %s", DUPLICATE_EXCLUDE_TAG, exc)
         return jsonify({"error": f"Could not create {DUPLICATE_EXCLUDE_TAG}: {exc}"}), 502
@@ -1626,6 +1648,9 @@ def favorites_tag():
         return jsonify({"error": "Invalid or missing device token."}), 401
     try:
         tag_id = _ensure_tag(FAVORITE_TAG)
+    except TagAliasConflict as exc:
+        log.warning("Could not create %s tag: %s", FAVORITE_TAG, exc)
+        return jsonify({"error": str(exc), "alias_of": exc.other}), 409
     except Exception as exc:
         log.warning("Could not ensure %s tag: %s", FAVORITE_TAG, exc)
         return jsonify({"error": f"Could not create {FAVORITE_TAG}: {exc}"}), 502
@@ -1652,6 +1677,9 @@ def display_mode_tag():
                         "allowed": list(DISPLAY_MODE_TAGS)}), 400
     try:
         tag_id = _ensure_tag(name)
+    except TagAliasConflict as exc:
+        log.warning("Could not create %s tag: %s", name, exc)
+        return jsonify({"error": str(exc), "alias_of": exc.other}), 409
     except Exception as exc:
         log.warning("Could not ensure %s tag: %s", name, exc)
         return jsonify({"error": f"Could not create {name}: {exc}"}), 502

@@ -457,6 +457,12 @@
         }
         .sda-changes { margin: 6px 0 0; padding-left: 18px; font-size: 12px; opacity: .9; }
         .sda-changes li { margin: 1px 0; word-break: break-word; }
+        .sda-confirm-overlay { z-index: 10001; }
+        .sda-confirm-box { width: min(460px, 90vw); }
+        .sda-confirm-box h3 { margin: 0 0 0.75rem; color: #fff; font-size: 1.05rem; }
+        .sda-confirm-box p { margin: 0 0 0.5rem; font-size: 0.85rem; line-height: 1.45; }
+        .sda-confirm-actions { justify-content: flex-end; margin-top: 1.25rem; }
+        .sda-confirm-actions .sda-btn { padding: 0.55rem 1.1rem; font-size: 0.85rem; }
         .sda-pill.approved  { background: rgba(74,222,128,.12); color: #4ade80; }
         .sda-pill.denied, .sda-pill.cancelled { background: #2a2a38; color: #a1a1aa; }
         .sda-pill.failed    { background: rgba(224,108,117,.15); color: #e06c75; }
@@ -480,6 +486,14 @@
         const [selected, setSelected] = useState(() => new Set());
         const [deleteFile, setDelFile] = useState(false);
         const [resolving, setResolving] = useState(false);
+
+        // In-page confirm instead of window.confirm(): embedded browsers (e.g. the
+        // headset's Vuplex web view) don't show native dialogs, so confirm() there
+        // silently returned false and Revoke/Approve did nothing.
+        const [ask, setAsk] = useState(null);   // { title, lines, okLabel, danger, done }
+        const askConfirm = (title, lines, okLabel, danger = false) =>
+            new Promise((done) => setAsk({ title, lines, okLabel, danger, done }));
+        const answer = (ok) => { if (ask) ask.done(ok); setAsk(null); };
         const busyRef = useRef(false);
 
         async function refresh() {
@@ -575,7 +589,7 @@
         }
 
         async function revoke(tokenId, name) {
-            if (!confirm(`Revoke "${name}"? It will need to re-pair.`)) return;
+            if (!(await askConfirm(`Revoke "${name}"?`, ["It will need to pair again."], "Revoke", true))) return;
             try {
                 await sidecarAdmin("/revoke", {
                     method: "POST",
@@ -624,7 +638,7 @@
                 if (nRemove) lines.push(`• Remove ${sc(nRemove)} from the Stash library. Files stay on disk; a rescan will re-import them.`);
                 if (nMerge)  lines.push(`• Merge tags/performers of ${sc(nMerge)} into the kept copy.`);
                 if (nEdit)   lines.push(`• Apply ${nEdit} metadata edit${nEdit === 1 ? "" : "s"} (new studios/performers/groups/tags they name are created).`);
-                if (!confirm(`Approve?\n\n${lines.join("\n")}`)) return;
+                if (!(await askConfirm("Approve?", lines, "Approve", nDelete > 0))) return;
             }
             setResolving(true);
             try {
@@ -794,10 +808,30 @@
                 onClick: () => setTab(id),
             }, label, count > 0 && ce("span", { className: "sda-tab-count" }, count));
 
+        const confirmBox = ask && ce("div", {
+            className: "sda-modal-overlay sda-confirm-overlay",
+            onClick: (e) => { if (e.target === e.currentTarget) answer(false); },
+            onKeyDown: (e) => { if (e.key === "Escape") answer(false); },
+        },
+            ce("div", { className: "sda-modal-box sda-confirm-box", role: "dialog", "aria-modal": "true" },
+                ce("h3", null, ask.title),
+                ask.lines.map((l, i) => ce("p", { key: i }, l)),
+                ce("div", { className: "sda-actions sda-confirm-actions" },
+                    ce("button", { className: "sda-btn sda-btn-deny", onClick: () => answer(false) }, "Cancel"),
+                    ce("button", {
+                        className: `sda-btn ${ask.danger ? "sda-btn-danger" : "sda-btn-approve"}`,
+                        onClick: () => answer(true),
+                        autoFocus: true,
+                    }, ask.okLabel)
+                )
+            )
+        );
+
         return ce("div", {
             className: "sda-modal-overlay",
-            onClick: (e) => { if (e.target === e.currentTarget) onClose(); },
+            onClick: (e) => { if (e.target === e.currentTarget && !ask) onClose(); },
         },
+            confirmBox,
             ce("div", { className: "sda-modal-box" },
                 ce("div", { className: "sda-modal-header" },
                     ce("h2", null, "Device Authentication"),
@@ -886,7 +920,6 @@
     function openDeviceAuthModal() {
         if (!React || !ReactDOM) {
             console.error(`[${PLUGIN_ID}] React/ReactDOM not available — cannot render modal.`);
-            alert("MRStashDeviceAuth: React is not available. Check browser console.");
             return;
         }
         injectStyles();
