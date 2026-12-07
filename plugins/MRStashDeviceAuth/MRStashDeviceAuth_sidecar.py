@@ -679,14 +679,20 @@ def _ensure_tag(name: str):
             return t["id"]
 
     # Stash refuses a new tag whose name is another tag's alias ("name 'X' is used as
-    # alias for 'Y'"). Say which tag, so the admin knows what to change. The aliased tag
-    # isn't reused: it's usually a broader one (e.g. "VR"), and would mean something else.
+    # alias for 'Y'"). If that tag is the same name spelled differently ("VR 180" for
+    # "VR180"), use it. Otherwise say which tag, so the admin knows what to change: a
+    # broader tag (e.g. "Virtual Reality") isn't reused, as it would mean something else.
     payload = _stash_gql(find, {
         "filter": {"per_page": -1},
         "tf": {"aliases": {"value": name, "modifier": "EQUALS"}},
     }, timeout=10)
     if not _gql_errors(payload):
-        for t in ((payload.get("data") or {}).get("findTags") or {}).get("tags") or []:
+        squash = lambda s: re.sub(r"[\s_-]", "", s or "").lower()
+        owners = ((payload.get("data") or {}).get("findTags") or {}).get("tags") or []
+        for t in owners:
+            if squash(t.get("name")) == squash(name):
+                return t["id"]
+        for t in owners:
             raise TagAliasConflict(name, t.get("name") or t.get("id"))
 
     create = """
