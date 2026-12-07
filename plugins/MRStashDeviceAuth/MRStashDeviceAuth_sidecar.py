@@ -660,11 +660,39 @@ class TagAliasConflict(RuntimeError):
                          f'(Tags > {other} > Edit) and try again.')
 
 
+def _squash(s):
+    return re.sub(r"[\s_-]", "", s or "").lower()
+
+
+def _display_mode_of_aliases(tag: dict):
+    """
+    The VR format a tag stands for through its aliases ("180" with alias "VR180"),
+    as the headset reads it (SceneDisplayTags.AliasMode): exactly one format among
+    the aliases, the tag's own name not a format, and never a generic "VR" /
+    "Virtual Reality" tag. Returns the DISPLAY_MODE_TAGS name, or None.
+    """
+    formats = {_squash(n): n for n in DISPLAY_MODE_TAGS}
+    name = _squash(tag.get("name"))
+    if name in formats or name in ("vr", "virtualreality"):
+        return None
+    found = {formats[_squash(a)] for a in tag.get("aliases") or [] if _squash(a) in formats}
+    return next(iter(found)) if len(found) == 1 else None
+
+
 def _ensure_tag(name: str):
     """Find a tag by exact name (case-insensitive) or create it. Returns its id."""
+    return _ensure_tag_entry(name)["id"]
+
+
+def _ensure_tag_entry(name: str, reuse_alias_owner=None):
+    """
+    Find a tag by exact name (case-insensitive) or create it. Returns {"id", "name"},
+    the name being the tag's own. reuse_alias_owner(tag) -> bool lets a caller accept
+    the tag that has `name` as an alias even though its name is different.
+    """
     find = """
     query FindTags($filter: FindFilterType, $tf: TagFilterType) {
-      findTags(filter: $filter, tag_filter: $tf) { tags { id name } }
+      findTags(filter: $filter, tag_filter: $tf) { tags { id name aliases } }
     }
     """
     payload = _stash_gql(find, {
@@ -676,7 +704,7 @@ def _ensure_tag(name: str):
         raise RuntimeError(err)
     for t in ((payload.get("data") or {}).get("findTags") or {}).get("tags") or []:
         if (t.get("name") or "").lower() == name.lower():
-            return t["id"]
+            return {"id": t["id"], "name": t.get("name") or name}
 
     # Stash refuses a new tag whose name is another tag's alias ("name 'X' is used as
     # alias for 'Y'"). If that tag is the same name spelled differently ("VR 180" for
@@ -687,11 +715,10 @@ def _ensure_tag(name: str):
         "tf": {"aliases": {"value": name, "modifier": "EQUALS"}},
     }, timeout=10)
     if not _gql_errors(payload):
-        squash = lambda s: re.sub(r"[\s_-]", "", s or "").lower()
         owners = ((payload.get("data") or {}).get("findTags") or {}).get("tags") or []
         for t in owners:
-            if squash(t.get("name")) == squash(name):
-                return t["id"]
+            if _squash(t.get("name")) == _squash(name) or (reuse_alias_owner and reuse_alias_owner(t)):
+                return {"id": t["id"], "name": t.get("name") or name}
         for t in owners:
             raise TagAliasConflict(name, t.get("name") or t.get("id"))
 
@@ -702,7 +729,7 @@ def _ensure_tag(name: str):
     err = _gql_errors(payload)
     if err:
         raise RuntimeError(err)
-    return payload["data"]["tagCreate"]["id"]
+    return {"id": payload["data"]["tagCreate"]["id"], "name": name}
 
 
 # ---------------------------------------------------------------------------
@@ -1682,14 +1709,16 @@ def display_mode_tag():
         return jsonify({"error": f"Not a VR format tag: {wanted!r}",
                         "allowed": list(DISPLAY_MODE_TAGS)}), 400
     try:
-        tag_id = _ensure_tag(name)
+        # A tag like "180" that has this name as an alias is used as is; the headset
+        # reads it back through the alias. "name" in the reply is the tag's own name.
+        tag = _ensure_tag_entry(name, reuse_alias_owner=lambda t: _display_mode_of_aliases(t) == name)
     except TagAliasConflict as exc:
         log.warning("Could not create %s tag: %s", name, exc)
         return jsonify({"error": str(exc), "alias_of": exc.other}), 409
     except Exception as exc:
         log.warning("Could not ensure %s tag: %s", name, exc)
         return jsonify({"error": f"Could not create {name}: {exc}"}), 502
-    return jsonify({"id": tag_id, "name": name})
+    return jsonify(tag)
 
 
 # ── Library scan (device-token gated) ────────────────────────────────────────
