@@ -1,9 +1,19 @@
 #!/usr/bin/env python3
 """
-MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.5.0
+MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.8.0
 
 Flask HTTP server that runs inside the Stash Docker container on port 9997
 (configurable). Stash executes this via the plugin task system.
+
+Changelog v0.8.0
+----------------
+- Settings (settings.json, edited in the Stash modal's Settings tab, all off
+  by default): share_storage, auto_approve_delete, auto_delete_files,
+  auto_approve_edits. GET/POST /settings (admin).
+- GET /library/storage: used/free space per drive holding a library folder,
+  only when share_storage is on.
+- With auto-approve on, /actions/request runs the action at once and answers
+  with the outcome (status approved/failed, auto_approved: true).
 
 Changelog v0.5.0
 ----------------
@@ -57,9 +67,17 @@ Endpoints
     POST /favorites/tag             Find or create the Favorite tag → {id, name}
     POST /display-mode/tag          Find or create one VR format tag {name} (VR180, VR180TB, …) → {id, name}
     POST /library/scan              Start a Stash library scan (saved Scan defaults) → {job_id, already_running}
+    GET  /library/storage           Used/free space per library drive → {enabled, drives:[{label,
+                                    paths, total, used, free, error}], updated_at, error}.
+                                    enabled=false (no drives) unless the share_storage setting is on.
 
   Admin-secret gated:
     GET  /summary                   {pending_pairings, pending_actions}
+    GET  /settings                  {settings, defaults, storage, storage_error}
+    POST /settings                  {share_storage?, auto_approve_delete?, auto_delete_files?,
+                                     auto_approve_edits?} (booleans; settings.json). With an
+                                    auto_approve_* setting on, matching /actions/request calls run
+                                    at once and answer with the outcome (status approved/failed).
     GET  /actions?status=pending|all
     POST /actions/resolve           {ids:[…]|"all", decision:"approve"|"deny", delete_file}
                                     (delete_file only applies to requests that didn't set it)
@@ -145,6 +163,7 @@ ADMIN_SECRET_FILE = PLUGIN_DIR / "admin_secret.txt"
 ASSETS_DIR        = PLUGIN_DIR / "assets"
 ADMIN_SECRET_ASSET = ASSETS_DIR / "admin_secret.json"
 ACTIONS_FILE      = PLUGIN_DIR / "actions.json"
+SETTINGS_FILE     = PLUGIN_DIR / "settings.json"
 
 def _default_stash_config_path() -> Path:
     if sys.platform == "win32":
@@ -204,6 +223,18 @@ MAX_NAME_BYTES        = 255         # ext4/xfs/apfs; SMB/eCryptfs can be lower
 # Library scan requests from headsets (/library/scan)
 LIBRARY_SCAN_COOLDOWN = 60          # seconds between scans a device may start
 
+# Settings an admin changes in the Stash modal's Settings tab (settings.json).
+# Everything is off by default: headsets get nothing extra and every request
+# waits for approval until an admin turns it on.
+SETTINGS_DEFAULTS = {
+    "share_storage":        False,  # /library/storage: free space of the library drives
+    "auto_approve_delete":  False,  # delete_scene requests run as soon as they arrive
+    "auto_delete_files":    False,  # …and delete the file when the headset didn't choose
+    "auto_approve_edits":   False,  # update_scene requests run as soon as they arrive
+}
+STORAGE_CONFIG_TTL   = 60           # seconds to cache Stash's library folder list
+STORAGE_STAT_TIMEOUT = 3            # seconds per folder; a hung network mount is skipped
+
 # GraphQL mutations a headset may run through /graphql. Everything else is
 # rejected with 403 — destructive operations (sceneDestroy, deleteFiles,
 # execSQL, configureGeneral, runPluginTask, …) must go through the
@@ -227,6 +258,7 @@ pending_codes:  dict = {}   # code  -> {device_name, expires_at}
 approved_codes: dict = {}   # code  -> {token, device_name, approved_at}
 devices:        dict = {}   # token -> {device_name, paired_at, last_seen}
 actions:        dict = {}   # action_id -> action record (see /actions/request)
+settings:       dict = {}   # SETTINGS_DEFAULTS keys -> values (settings.json)
 state_lock = threading.Lock()
 
 ADMIN_SECRET: str = ""  # set in main()
@@ -325,6 +357,29 @@ def _save_actions() -> None:
     tmp = ACTIONS_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(actions, indent=2))
     os.replace(tmp, ACTIONS_FILE)
+
+
+def _load_settings() -> dict:
+    out = dict(SETTINGS_DEFAULTS)
+    if SETTINGS_FILE.exists():
+        try:
+            data = json.loads(SETTINGS_FILE.read_text())
+            out.update({k: bool(v) for k, v in data.items() if k in SETTINGS_DEFAULTS})
+        except Exception as exc:
+            log.warning("Could not read settings.json: %s — using defaults.", exc)
+    return out
+
+
+def _save_settings() -> None:
+    """Caller must hold state_lock."""
+    tmp = SETTINGS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(settings, indent=2))
+    os.replace(tmp, SETTINGS_FILE)
+
+
+def _setting(key: str) -> bool:
+    with state_lock:
+        return bool(settings.get(key, SETTINGS_DEFAULTS[key]))
 
 
 def _prune_actions() -> None:
@@ -1415,6 +1470,7 @@ def _action_for_device(a: dict, token_id: str) -> dict:
         # so the headset can re-show what it asked for.
         "changes":      "\n".join(a.get("changes") or []),
         "edit_json":    json.dumps(a["edit"]) if a.get("edit") else "",
+        "auto_approved": bool(a.get("auto_approved")),
     }
 
 
@@ -1430,6 +1486,52 @@ def _action_for_admin(a: dict) -> dict:
         for r in a["requesters"]
     ]
     return out
+
+
+def _run_claimed_action(action_id: str, decision: str, default_delete_file: bool,
+                        auto: bool = False) -> dict:
+    """
+    Carry out (or deny) one action the caller has already set to "processing",
+    and record the outcome. default_delete_file applies to delete requests that
+    didn't state an intent. auto = approved by a Settings toggle, not an admin.
+    """
+    with state_lock:
+        a = actions[action_id]
+        scene_id, title = a["scene_id"], a["scene_title"]
+        wanted   = a.get("requested_delete_file")
+        this_del = default_delete_file if wanted is None else bool(wanted)
+        merge_to = a.get("merge_into")
+        a_type   = a["type"]
+        edit     = a.get("edit")
+
+    warning = None
+    if decision == "deny":
+        status, err = "denied", None
+    elif a_type == "update_scene":
+        status, err, warning = _execute_update_action(scene_id, edit or {})
+        this_del = None
+    else:
+        status, err, warning = _execute_delete_action(scene_id, this_del, merge_to)
+
+    with state_lock:
+        a = actions[action_id]
+        a["status"]        = status
+        a["error"]         = err
+        a["warning"]       = warning
+        a["delete_file"]   = this_del if decision == "approve" and a_type == "delete_scene" else None
+        a["resolved_at"]   = _now_iso()
+        a["resolved_ts"]   = time.time()
+        a["auto_approved"] = auto
+        _save_actions()
+
+    log.info("Action %s (%s scene %s '%s') → %s%s%s%s", action_id, a_type, scene_id, title,
+             status, " [auto-approved]" if auto else "", f" ({err})" if err else "",
+             f" [warning: {warning}]" if warning else "")
+    return {"id": action_id, "status": status, "error": err, "warning": warning}
+
+
+def _auto_approve_key(a_type: str) -> str:
+    return "auto_approve_edits" if a_type == "update_scene" else "auto_approve_delete"
 
 
 @app.post("/actions/request")
@@ -1520,6 +1622,10 @@ def action_request():
         }],
     }
     with state_lock:
+        auto = bool(settings.get("auto_approve_delete"))
+        default_del = bool(settings.get("auto_delete_files"))
+        if auto:
+            record["status"] = "processing"   # claimed: an admin can't resolve it in parallel
         _prune_actions()
         actions[record["id"]] = record
         _save_actions()
@@ -1528,7 +1634,11 @@ def action_request():
              scene_id, summary["scene_title"], device_name,
              "" if want_del is None else f" [delete_file={want_del}]",
              f" [merge_into={merge_to}]" if merge_to else "")
-    return jsonify({**_action_for_device(record, token_id), "duplicate": False})
+    if auto:
+        _run_claimed_action(record["id"], "approve", default_del, auto=True)
+    with state_lock:
+        result = _action_for_device(actions[record["id"]], token_id)
+    return jsonify({**result, "duplicate": False})
 
 
 def _request_update(token_id: str, scene_id: str, reason: str, raw_edit):
@@ -1595,11 +1705,18 @@ def _request_update(token_id: str, scene_id: str, reason: str, raw_edit):
             _prune_actions()
             actions[record["id"]] = record
             replaced = False
+        auto = bool(settings.get("auto_approve_edits"))
+        if auto:
+            record["status"] = "processing"   # claimed: an admin can't resolve it in parallel
         _save_actions()
         result = _action_for_device(record, token_id)
 
     log.info("Edit %s for scene %s ('%s') by '%s': %s", "updated" if replaced else "requested",
              scene_id, title, device_name, "; ".join(changes))
+    if auto:
+        _run_claimed_action(record["id"], "approve", False, auto=True)
+        with state_lock:
+            result = _action_for_device(actions[record["id"]], token_id)
     return jsonify({**result, "duplicate": replaced})
 
 
@@ -1811,6 +1928,144 @@ def library_scan():
     return jsonify({"job_id": job_id, "already_running": False})
 
 
+# ── Library storage (device-token gated, off unless share_storage) ───────────
+
+_storage_cache = {"at": 0.0, "paths": []}
+
+
+def _library_paths() -> list:
+    """Stash's library folders (Settings → Library), cached STORAGE_CONFIG_TTL seconds."""
+    now = time.monotonic()
+    with state_lock:
+        if now - _storage_cache["at"] < STORAGE_CONFIG_TTL:
+            return list(_storage_cache["paths"])
+    payload = _stash_gql("query { configuration { general { stashes { path } } } }", {}, timeout=10)
+    err = _gql_errors(payload)
+    if err:
+        raise RuntimeError(err)
+    stashes = ((((payload.get("data") or {}).get("configuration") or {})
+                .get("general") or {}).get("stashes") or [])
+    paths = [s["path"] for s in stashes if s.get("path")]
+    with state_lock:
+        _storage_cache.update(at=now, paths=paths)
+    return paths
+
+
+def _mount_point(path: str) -> str:
+    p = os.path.realpath(path)
+    while not os.path.ismount(p):
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    return p
+
+
+def _stat_folder(path: str):
+    """(device id, mount point, shutil usage) for one folder. Can block on a dead network mount."""
+    import shutil
+    return os.stat(path).st_dev, _mount_point(path), shutil.disk_usage(path)
+
+
+def _library_storage() -> list:
+    """
+    One entry per drive holding a library folder. Folders on the same
+    filesystem (same st_dev) are listed together so its space isn't counted
+    twice. Each folder is stat'ed in a worker with a timeout, so a hung
+    network mount shows as an error instead of stalling the request.
+    """
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+    paths = _library_paths()
+    drives, order = {}, []
+    pool = ThreadPoolExecutor(max_workers=max(1, min(8, len(paths))))
+    try:
+        futures = [(p, pool.submit(_stat_folder, p)) for p in paths]
+        for path, fut in futures:
+            try:
+                dev, mount, usage = fut.result(timeout=STORAGE_STAT_TIMEOUT)
+            except FutureTimeout:
+                key = "err:" + path
+                drives[key] = {"label": path, "paths": [path], "total": 0, "used": 0, "free": 0,
+                               "error": "Timed out reading this folder"}
+                order.append(key)
+                continue
+            except Exception as exc:
+                key = "err:" + path
+                drives[key] = {"label": path, "paths": [path], "total": 0, "used": 0, "free": 0,
+                               "error": str(exc) or exc.__class__.__name__}
+                order.append(key)
+                continue
+            if dev in drives:
+                drives[dev]["paths"].append(path)
+                continue
+            drives[dev] = {"label": mount, "paths": [path], "total": int(usage.total),
+                           "used": int(usage.used), "free": int(usage.free), "error": ""}
+            order.append(dev)
+    finally:
+        pool.shutdown(wait=False)
+    return [drives[k] for k in order]
+
+
+@app.get("/library/storage")
+def library_storage():
+    """
+    Used and free space of the drives holding Stash's library folders, for the
+    headset's browser. Off unless an admin turned on "Share library storage" in
+    the Stash modal; then {"enabled": false, "drives": []} so the headset can
+    say why. Always 200 for a valid token so the headset can tell "off" apart
+    from an older sidecar (404).
+    """
+    token_id = _extract_token()
+    if not _validate_token(token_id):
+        return jsonify({"error": "Invalid or missing device token."}), 401
+    if not _setting("share_storage"):
+        return jsonify({"enabled": False, "drives": [], "updated_at": _now_iso(), "error": ""})
+    try:
+        drives = _library_storage()
+    except Exception as exc:
+        log.warning("Could not read library storage: %s", exc)
+        return jsonify({"enabled": True, "drives": [], "updated_at": _now_iso(),
+                        "error": f"Could not read Stash's library folders: {exc}"})
+    return jsonify({"enabled": True, "drives": drives, "updated_at": _now_iso(), "error": ""})
+
+
+# ── Settings (admin-secret gated) ────────────────────────────────────────────
+
+@app.get("/settings")
+@require_admin
+def get_settings():
+    """The Settings tab: current values, plus what headsets would see for storage."""
+    with state_lock:
+        current = dict(settings)
+    try:
+        storage, storage_err = _library_storage(), ""
+    except Exception as exc:
+        storage, storage_err = [], str(exc)
+    return jsonify({"settings": current, "defaults": SETTINGS_DEFAULTS,
+                    "storage": storage, "storage_error": storage_err})
+
+
+@app.post("/settings")
+@require_admin
+def update_settings():
+    """Body: any subset of SETTINGS_DEFAULTS keys with true/false values."""
+    body = request.get_json(silent=True) or {}
+    unknown = [k for k in body if k not in SETTINGS_DEFAULTS]
+    if unknown:
+        return jsonify({"error": f"Unknown setting(s): {', '.join(unknown)}"}), 400
+    bad = [k for k, v in body.items() if not isinstance(v, bool)]
+    if bad:
+        return jsonify({"error": f"Settings must be true or false: {', '.join(bad)}"}), 400
+    with state_lock:
+        changed = {k: v for k, v in body.items() if settings.get(k) != v}
+        settings.update(body)
+        _save_settings()
+        current = dict(settings)
+    for k, v in changed.items():
+        log.info("Setting %s → %s", k, "on" if v else "off")
+    return jsonify({"settings": current})
+
+
 # ── Pending actions: admin side ──────────────────────────────────────────────
 
 @app.get("/summary")
@@ -1871,40 +2126,7 @@ def resolve_actions():
         _save_actions()
         target_ids = [a["id"] for a in targets]
 
-    results = []
-    for action_id in target_ids:
-        with state_lock:
-            a = actions[action_id]
-            scene_id, title = a["scene_id"], a["scene_title"]
-            wanted   = a.get("requested_delete_file")
-            this_del = delete_file if wanted is None else bool(wanted)
-            merge_to = a.get("merge_into")
-            a_type   = a["type"]
-            edit     = a.get("edit")
-
-        warning = None
-        if decision == "deny":
-            status, err = "denied", None
-        elif a_type == "update_scene":
-            status, err, warning = _execute_update_action(scene_id, edit or {})
-            this_del = None
-        else:
-            status, err, warning = _execute_delete_action(scene_id, this_del, merge_to)
-
-        with state_lock:
-            a = actions[action_id]
-            a["status"]      = status
-            a["error"]       = err
-            a["warning"]     = warning
-            a["delete_file"] = this_del if decision == "approve" and a_type == "delete_scene" else None
-            a["resolved_at"] = _now_iso()
-            a["resolved_ts"] = time.time()
-            _save_actions()
-
-        log.info("Action %s (%s scene %s '%s') → %s%s%s", action_id, a["type"], scene_id,
-                 title, status, f" ({err})" if err else "", f" [warning: {warning}]" if warning else "")
-        results.append({"id": action_id, "status": status, "error": err, "warning": warning})
-
+    results = [_run_claimed_action(i, decision, delete_file) for i in target_ids]
     return jsonify({"results": results})
 
 
@@ -2484,8 +2706,10 @@ def main():
 
     devices = _load_devices()
     actions.update(_load_actions())
+    settings.update(_load_settings())
     log.info("Loaded %d device(s), %d action(s) (%d pending)", len(devices), len(actions),
              sum(1 for a in actions.values() if a["status"] == "pending"))
+    log.info("Settings: %s", ", ".join(f"{k}={'on' if v else 'off'}" for k, v in settings.items()))
 
     port = _get_port(stash_input)
     log.info("Starting MRStashDeviceAuth sidecar on :%d (PID %d)", port, os.getpid())

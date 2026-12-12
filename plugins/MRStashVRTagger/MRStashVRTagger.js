@@ -93,6 +93,54 @@
     }
   }
 
+  // audit.json is a snapshot from the last audit run; applying changes in the
+  // modal edits Stash but not that file. Re-check the listed scenes' current
+  // tags so already-handled entries drop out of the list and the badge count.
+  async function findScenesTags(ids) {
+    const q = arg => `query($ids: [ID!]) {
+      findScenes(${arg}: $ids, filter: { per_page: -1 }) { scenes { id tags { id name } } }
+    }`;
+    try {
+      return (await gql(q("ids"), { ids })).findScenes.scenes;
+    } catch (_) {
+      // Older Stash only has scene_ids: [Int!]
+      return (await gql(q("scene_ids").replace("[ID!]", "[Int!]"), { ids: ids.map(Number) })).findScenes.scenes;
+    }
+  }
+
+  async function pruneAudit(audit) {
+    if (!audit) return audit;
+    const entries = [...audit.needs_add, ...audit.needs_remove];
+    if (!entries.length) return audit;
+    try {
+      const scenes = await findScenesTags(entries.map(e => String(e.id)));
+      const byId = new Map(scenes.map(s => [String(s.id), s.tags || []]));
+      const vrName = (audit.tag_name || "").toLowerCase();
+      const ignName = (audit.ignore_tag_name || "VR Tagger: Ignore").toLowerCase();
+      let nowIgnored = 0;
+      const stillNeeded = e => {
+        const tags = byId.get(String(e.id));
+        if (!tags) return false; // scene deleted since the audit
+        if (tags.some(t => t.name.toLowerCase() === ignName)) { nowIgnored++; return false; }
+        const hasVr = tags.some(t => (audit.tag_id && t.id === audit.tag_id) || t.name.toLowerCase() === vrName);
+        return e.action === "add" ? !hasVr : hasVr;
+      };
+      return {
+        ...audit,
+        needs_add: audit.needs_add.filter(stillNeeded),
+        needs_remove: audit.needs_remove.filter(stillNeeded),
+        ignored_count: (audit.ignored_count || 0) + nowIgnored,
+      };
+    } catch (e) {
+      LOG("prune failed, showing raw audit", e);
+      return audit;
+    }
+  }
+
+  async function loadAudit() {
+    return pruneAudit(await fetchAudit());
+  }
+
   // ── Modal ──────────────────────────────────────────────────────────────────
 
   let _modalRoot = null;
@@ -108,6 +156,7 @@
 
   function closeModal() {
     if (_modalRoot && ReactDOM) ReactDOM.unmountComponentAtNode(_modalRoot);
+    refreshNavButton();
   }
 
   function AuditModal({ onClose }) {
@@ -145,7 +194,7 @@
 
     useEffect(() => {
       document.body.style.overflow = "hidden";
-      fetchAudit().then(d => { setAudit(d); setLoading(false); });
+      loadAudit().then(d => { setAudit(d); setLoading(false); });
       return () => { document.body.style.overflow = ""; };
     }, []);
 
@@ -161,7 +210,7 @@
         if (fresh && fresh.generated_at && fresh.generated_at !== oldStamp) {
           clearInterval(iv);
           tagIdRef.current = null;
-          setAudit(fresh);
+          setAudit(await pruneAudit(fresh));
           setRunning(false);
           setDoneIds({});
           setIgnoredIds({});
@@ -328,8 +377,9 @@
   document.querySelectorAll("#vra-nav-btn").forEach(el => el.remove());
 
   // Only show the icon if there's an audit available
-  const audit = await fetchAudit();
+  const audit = await loadAudit();
   if (!audit) return;
+  if (target.querySelector("#vra-nav-btn")) return; // another call won the race
 
   const total = audit.needs_add.length + audit.needs_remove.length;
 
@@ -361,11 +411,17 @@
   }
 }
 
+  // Rebuild the button so its badge reflects changes made in the modal
+  function refreshNavButton() {
+    document.querySelectorAll("#vra-nav-btn").forEach(el => el.remove());
+    return injectNavButton();
+  }
+
   setTimeout(injectNavButton, 800);
   if (PluginApi && PluginApi.Event) {
     PluginApi.Event.addEventListener("stash:location", () => setTimeout(injectNavButton, 300));
   }
 
   // Expose for debugging
-  window.MRStashVRTagger = { open: openModal, refresh: injectNavButton };
+  window.MRStashVRTagger = { open: openModal, refresh: refreshNavButton };
 })();

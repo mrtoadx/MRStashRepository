@@ -1,5 +1,13 @@
 /**
- * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.7.0
+ * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.8.0
+ *
+ * Changelog v0.8.0
+ * ----------------
+ * - Settings tab: share library storage with headsets, auto-approve delete
+ *   requests (optionally deleting files when the headset didn't choose),
+ *   auto-approve metadata edits. Stored by the sidecar in settings.json.
+ *   Shows the library drives' used/free space as headsets would see it.
+ * - Recently Resolved marks auto-approved actions.
  *
  * Changelog v0.7.0
  * ----------------
@@ -466,6 +474,33 @@
         .sda-pill.approved  { background: rgba(74,222,128,.12); color: #4ade80; }
         .sda-pill.denied, .sda-pill.cancelled { background: #2a2a38; color: #a1a1aa; }
         .sda-pill.failed    { background: rgba(224,108,117,.15); color: #e06c75; }
+        .sda-pill.auto      { background: rgba(124,106,247,.15); color: #a99cff; margin-right: 0.35rem; }
+
+        .sda-setting { cursor: pointer; justify-content: flex-start; align-items: flex-start; }
+        .sda-setting.nested { margin-left: 1.75rem; }
+        .sda-setting.disabled { opacity: 0.45; cursor: not-allowed; }
+        .sda-setting .sda-card-info small { line-height: 1.4; }
+        .sda-switch { position: relative; width: 36px; height: 20px; flex-shrink: 0; margin-top: 2px; }
+        .sda-switch input { opacity: 0; width: 0; height: 0; position: absolute; }
+        .sda-switch span {
+            position: absolute; inset: 0; border-radius: 10px; background: #2a2a38;
+            transition: background .15s;
+        }
+        .sda-switch span::before {
+            content: ""; position: absolute; left: 3px; top: 3px; width: 14px; height: 14px;
+            border-radius: 50%; background: #a1a1aa; transition: transform .15s, background .15s;
+        }
+        .sda-switch input:checked + span { background: #7c6af7; }
+        .sda-switch input:checked + span::before { transform: translateX(16px); background: #fff; }
+        .sda-switch.danger input:checked + span { background: #b91c1c; }
+        .sda-drive { display: block; }
+        .sda-drive-head { display: flex; justify-content: space-between; gap: 0.75rem; font-size: 0.85rem; }
+        .sda-drive-head strong { color: #fff; }
+        .sda-drive-head span { color: #a1a1aa; white-space: nowrap; }
+        .sda-bar { height: 8px; border-radius: 4px; background: #2a2a38; overflow: hidden; margin: 0.45rem 0 0.3rem; }
+        .sda-bar div { height: 100%; border-radius: 4px; background: #4ade80; }
+        .sda-bar div.warn { background: #fbbf24; }
+        .sda-bar div.full { background: #ef4444; }
         `;
         document.head.appendChild(style);
     }
@@ -486,6 +521,9 @@
         const [selected, setSelected] = useState(() => new Set());
         const [deleteFile, setDelFile] = useState(false);
         const [resolving, setResolving] = useState(false);
+        const [cfg, setCfg]           = useState(null);   // GET /settings, null until loaded
+        const [cfgMissing, setCfgMissing] = useState(false); // sidecar too old for /settings
+        const cfgSeq = useRef(0);   // bumps on each save so a refresh in flight can't undo a toggle
 
         // In-page confirm instead of window.confirm(): embedded browsers (e.g. the
         // headset's Vuplex web view) don't show native dialogs, so confirm() there
@@ -515,10 +553,12 @@
 
                 if (!ADMIN_SECRET) await loadAdminSecret();
 
-                const [pRes, dRes, aRes] = await Promise.all([
+                const seq = cfgSeq.current;
+                const [pRes, dRes, aRes, sRes] = await Promise.all([
                     sidecarAdmin("/pending"),
                     sidecarAdmin("/devices"),
                     sidecarAdmin("/actions?status=all"),
+                    sidecarAdmin("/settings").catch(() => null),
                 ]);
                 if ([pRes, dRes, aRes].some((r) => r.status === 401)) {
                     setError("Admin auth failed. Try closing and reopening the modal.");
@@ -536,6 +576,13 @@
 
                 // Older sidecars don't have /actions — treat as empty rather than erroring.
                 const acts = aRes.ok ? ((await aRes.json()).actions || []) : [];
+                if (sRes && sRes.ok) {
+                    const sj = await sRes.json();
+                    if (seq === cfgSeq.current) setCfg(sj);
+                    setCfgMissing(false);
+                } else if (sRes && sRes.status === 404) {
+                    setCfgMissing(true);
+                }
                 setActs(acts);
                 const stillPending = new Set(acts.filter((a) => a.status === "pending").map((a) => a.id));
                 setSelected((prev) => new Set([...prev].filter((id) => stillPending.has(id))));
@@ -661,6 +708,104 @@
             refresh();
         }
 
+        // ── Settings ───────────────────────────────────────────────────────
+        async function saveSetting(key, value) {
+            if (value && key === "auto_approve_delete" && !(await askConfirm(
+                "Auto-approve delete requests?",
+                ["Delete requests from paired headsets will run as soon as they arrive, without showing up here first.",
+                 "A request that asks to delete the file from disk deletes it permanently."],
+                "Turn on", true))) return;
+            if (value && key === "auto_delete_files" && !(await askConfirm(
+                "Delete files when the headset doesn't say?",
+                ["Auto-approved deletes that don't state a preference will delete the video file from disk, not just remove the scene from Stash. This cannot be undone."],
+                "Turn on", true))) return;
+            cfgSeq.current++;
+            setCfg((c) => c && { ...c, settings: { ...c.settings, [key]: value } });
+            try {
+                const res = await sidecarAdmin("/settings", {
+                    method: "POST",
+                    body: JSON.stringify({ [key]: value }),
+                });
+                const j = await res.json().catch(() => ({}));
+                if (!res.ok) setError(j.error || `Saving setting failed (${res.status})`);
+            } catch (e) { setError(e.message); }
+            cfgSeq.current++;
+            refresh();
+        }
+
+        function settingRow(key, title, detail, opts = {}) {
+            const on = !!cfg?.settings?.[key];
+            const disabled = !cfg || opts.disabled;
+            return ce("label", {
+                key, className: `sda-card sda-setting${opts.nested ? " nested" : ""}${disabled ? " disabled" : ""}`,
+            },
+                ce("span", { className: `sda-switch${opts.danger ? " danger" : ""}` },
+                    ce("input", {
+                        type: "checkbox", checked: on, disabled,
+                        onChange: (e) => saveSetting(key, e.target.checked),
+                    }),
+                    ce("span")
+                ),
+                ce("div", { className: "sda-card-info" },
+                    ce("strong", null, title),
+                    ce("small", null, detail)
+                )
+            );
+        }
+
+        function driveCard(d, i) {
+            if (d.error) {
+                return ce("div", { key: i, className: "sda-card sda-drive" },
+                    ce("div", { className: "sda-drive-head" }, ce("strong", null, d.label)),
+                    ce("div", { className: "sda-warn" }, `⚠ ${d.error}`));
+            }
+            // Reserved blocks count as taken (used + free < total), so this matches "free of total" and df.
+            const pct = d.total ? Math.round((1 - d.free / d.total) * 100) : 0;
+            return ce("div", { key: i, className: "sda-card sda-drive" },
+                ce("div", { className: "sda-drive-head" },
+                    ce("strong", null, d.label),
+                    ce("span", null, `${fmtSize(d.free)} free of ${fmtSize(d.total)} · ${pct}% used`)),
+                ce("div", { className: "sda-bar" },
+                    ce("div", { className: pct >= 90 ? "full" : pct >= 75 ? "warn" : "", style: { width: `${pct}%` } })),
+                ce("div", { className: "sda-path", title: (d.paths || []).join("\n") },
+                    `Library: ${(d.paths || []).join(", ")}`)
+            );
+        }
+
+        function renderSettingsTab() {
+            if (cfgMissing) {
+                return ce("div", { className: "sda-empty" },
+                    "This sidecar is too old for settings. Update the MRStashDeviceAuth plugin and reload.");
+            }
+            if (!cfg) return ce("div", { className: "sda-empty" }, "Loading…");
+            const autoDel = !!cfg.settings?.auto_approve_delete;
+            const drives = cfg.storage || [];
+            return ce(React.Fragment, null,
+                ce("div", { className: "sda-section-label" }, "📤 What headsets can see"),
+                settingRow("share_storage", "Share library storage",
+                    "Headsets can show how full the drives holding your Stash library folders are " +
+                    "(drive, used and free space, library folder paths). Off: they get nothing."),
+                ce("div", { className: "sda-section-label" }, "⚡ Skip the approval queue"),
+                settingRow("auto_approve_delete", "Auto-approve delete requests",
+                    "Delete requests from paired headsets run as soon as they arrive. A request that " +
+                    "asks to delete the file deletes it from disk.", { danger: true }),
+                settingRow("auto_delete_files", "…and delete the file when the headset doesn't say",
+                    "Off: auto-approved deletes without a preference only remove the scene from Stash and " +
+                    "keep the file. On: the file is deleted from disk too.",
+                    { nested: true, danger: true, disabled: !autoDel }),
+                settingRow("auto_approve_edits", "Auto-approve metadata edits",
+                    "Title, details, date, studio, performers, groups and tag edits from headsets apply at once. " +
+                    "New studios, performers, groups and tags they name are created."),
+                ce("div", { className: "sda-section-label" },
+                    `💾 Library storage${cfg.settings?.share_storage ? "" : " (not shared with headsets)"}`),
+                cfg.storage_error
+                    ? ce("div", { className: "sda-status-banner error" }, `Couldn't read storage: ${cfg.storage_error}`)
+                    : drives.length === 0
+                        ? ce("div", { className: "sda-empty" }, "No library folders found in Stash's settings.")
+                        : drives.map(driveCard)
+            );
+        }
+
         function fmtSize(bytes) {
             if (!bytes) return "";
             const u = ["B", "KB", "MB", "GB", "TB"];
@@ -749,6 +894,7 @@
                          who && `from ${who}`, fmtTime(a.resolved_at)].filter(Boolean).join(" · ")),
                     a.warning && ce("div", { className: "sda-warn" }, `⚠ ${a.warning}`)
                 ),
+                a.auto_approved && ce("span", { className: "sda-pill auto", title: "Approved by a Settings toggle" }, "auto"),
                 ce("span", { className: `sda-pill ${a.status}` }, a.status)
             );
         }
@@ -840,7 +986,7 @@
                 ce("div", { className: "sda-subtitle" },
                     ce("span", { className: `sda-dot ${statusDotClass}` }),
                     statusText,
-                    " · Approve pairing requests, manage devices, and review headset requests."
+                    " · Approve pairing requests, manage devices, review headset requests, and choose what headsets may do."
                 ),
 
                 error && ce("div", { className: "sda-status-banner error" }, error),
@@ -850,10 +996,12 @@
 
                 ce("div", { className: "sda-tabs" },
                     tabBtn("devices", "Devices", pending.length),
-                    tabBtn("actions", "Pending Actions", selectable.length)
+                    tabBtn("actions", "Pending Actions", selectable.length),
+                    tabBtn("settings", "Settings", 0)
                 ),
 
                 tab === "actions" && renderActionsTab(),
+                tab === "settings" && renderSettingsTab(),
 
                 tab === "devices" && ce(React.Fragment, null,
                 ce("div", { className: "sda-section-label" },
