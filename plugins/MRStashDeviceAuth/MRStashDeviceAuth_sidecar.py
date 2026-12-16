@@ -216,7 +216,8 @@ FAVORITE_TAG          = "Favorite"   # scene favorites (heart) are this tag
 # VR format tags the headset saves from the interstitial's display-mode dropdown.
 # Only these names can be created through /display-mode/tag. Keep in step with
 # SceneDisplayTags.cs in MRStash.
-DISPLAY_MODE_TAGS     = ("VR180", "VR180TB", "VR180Fisheye", "VR360", "VR360TB", "VR360Mono", "Flat")
+DISPLAY_MODE_TAGS     = ("VR180", "VR180TB", "VR180Fisheye", "VR360", "VR360TB", "VR360Mono", "Flat",
+                         "3D-SBS-Half", "3D-SBS-Full")   # flat 3D side-by-side (not VR)
 DELETE_SUFFIX         = ".delete"   # Stash soft-deletes by renaming to "<name>.delete"
 MAX_NAME_BYTES        = 255         # ext4/xfs/apfs; SMB/eCryptfs can be lower
 
