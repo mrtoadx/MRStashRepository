@@ -9,6 +9,13 @@ PLUGIN_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 ASSETS_DIR = os.path.join(PLUGIN_DIR, "assets")
 SESSION_COOKIE = None
 
+# MRStash format tags (MRStash/Assets/Scripts/Stash/SceneDisplayTags.cs, Map), in
+# the same order: the VR layouts first, then the flat ones. A format tag says what
+# the file is, so it decides over the aspect ratio: a 4096x4096 VR360TB file is VR,
+# a 3840x1080 3D-SBS-Full file isn't. Names match ignoring case, spaces, '-', '_'.
+VR_FORMAT_TAGS = ["VR180", "VR180TB", "VR180Fisheye", "VR360", "VR360TB", "VR360Mono"]
+FLAT_FORMAT_TAGS = ["3D-SBS-Half", "3D-SBS-Full", "Flat"]
+
 
 # Stash only shows stderr in its log (stdout is the plugin's result), and reads
 # the level from a \x01<level>\x02 prefix: t(race), d(ebug), i(nfo), w(arn), e(rror), p(rogress)
@@ -38,6 +45,25 @@ def graphql_query(url, apikey, query, variables=None):
     except urllib.error.URLError as e:
         log(f"GraphQL request failed: {e}", "e")
         sys.exit(1)
+
+
+def normalize_tag(name):
+    """Same as SceneDisplayTags.Normalize: drop spaces, '-' and '_', lower case."""
+    return "".join(c for c in (name or "") if c not in " -_").lower()
+
+
+_FORMAT_TAGS = [(normalize_tag(n), n, True) for n in VR_FORMAT_TAGS] + \
+               [(normalize_tag(n), n, False) for n in FLAT_FORMAT_TAGS]
+
+
+def format_tag_of(tags):
+    """(is_vr, format tag name) for the scene's format tag, or (None, None) if it has none.
+    With several, the first in SceneDisplayTags order wins (VR before flat), as in MRStash."""
+    names = {normalize_tag(t.get("name")) for t in tags or []}
+    for norm, name, is_vr in _FORMAT_TAGS:
+        if norm in names:
+            return is_vr, name
+    return None, None
 
 
 def find_or_create_vr_tag(url, apikey, tag_name):
@@ -88,6 +114,28 @@ def fetch_all_scenes(url, apikey):
     return all_scenes
 
 
+def audit_entry(scene, w, h, has_vr, threshold):
+    """The audit row for one scene, or None if its VR tag is right.
+    A format tag decides whether the scene is VR; without one, the aspect ratio does."""
+    ratio = w / h
+    format_is_vr, format_tag = format_tag_of(scene.get("tags"))
+    is_vr = format_is_vr if format_is_vr is not None else ratio >= threshold
+    if is_vr == has_vr:
+        return None
+    entry = {
+        "id": scene["id"],
+        "title": scene.get("title") or f"Scene #{scene['id']}",
+        "screenshot": (scene.get("paths") or {}).get("screenshot"),
+        "width": w,
+        "height": h,
+        "ratio": round(ratio, 3),
+        "action": "add" if is_vr else "remove",
+    }
+    if format_tag:
+        entry["format_tag"] = format_tag
+    return entry
+
+
 def task_audit_vr_tags(url, apikey, plugins_config):
     cfg = plugins_config.get("MRStashVRTagger", {}) or {}
     tag_name = (cfg.get("vr_tag_name") or "Virtual Reality").strip()
@@ -107,8 +155,8 @@ def task_audit_vr_tags(url, apikey, plugins_config):
     scenes = fetch_all_scenes(url, apikey)
     log(f"Auditing {len(scenes)} scenes…")
 
-    needs_add = []      # wide enough, but no VR tag
-    needs_remove = []   # has VR tag, but not wide enough
+    needs_add = []      # VR (format tag, else wide enough), but no VR tag
+    needs_remove = []   # has VR tag, but not VR (flat format tag, else not wide enough)
     skipped = []        # no file / no dimensions
     ignored_count = 0   # marked with the ignore tag
 
@@ -128,27 +176,16 @@ def task_audit_vr_tags(url, apikey, plugins_config):
             skipped.append({"id": scene["id"], "title": scene.get("title"), "reason": "no dimensions"})
             continue
 
-        ratio = w / h
-        is_wide = ratio >= threshold
         has_vr = any(
             (vr_tag_id and t["id"] == vr_tag_id) or t["name"].lower() == tag_name.lower()
             for t in tags
         )
-
-        entry = {
-            "id": scene["id"],
-            "title": scene.get("title") or f"Scene #{scene['id']}",
-            "screenshot": (scene.get("paths") or {}).get("screenshot"),
-            "width": w,
-            "height": h,
-            "ratio": round(ratio, 3),
-        }
-
-        if is_wide and not has_vr:
-            entry["action"] = "add"
+        entry = audit_entry(scene, w, h, has_vr, threshold)
+        if entry is None:
+            continue
+        if entry["action"] == "add":
             needs_add.append(entry)
-        elif has_vr and not is_wide:
-            entry["action"] = "remove"
+        else:
             needs_remove.append(entry)
 
     result = {
@@ -172,7 +209,8 @@ def task_audit_vr_tags(url, apikey, plugins_config):
 
     for entry in needs_add + needs_remove:
         log(f"{entry['action'].upper()}: {entry['title']} "
-            f"({entry['width']}x{entry['height']}, {entry['ratio']}:1)", "d")
+            f"({entry['width']}x{entry['height']}, {entry['ratio']}:1"
+            + (f", format tag {entry['format_tag']}" if entry.get("format_tag") else "") + ")", "d")
     log(f"Done. {len(needs_add)} need ADD, {len(needs_remove)} need REMOVE, "
         f"{len(skipped)} skipped, {ignored_count} ignored. Wrote {out_path}")
     log("Click the VR icon in the navbar to review and apply changes.")

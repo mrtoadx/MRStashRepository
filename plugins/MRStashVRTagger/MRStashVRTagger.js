@@ -320,7 +320,8 @@
                 }, entry.title),
                 ce("div", { className: "vra-row-meta" },
                   `${entry.width}×${entry.height}`,
-                  ce("span", { className: "vra-ratio" }, ` (${entry.ratio.toFixed(2)}:1)`)
+                  ce("span", { className: "vra-ratio" }, ` (${entry.ratio.toFixed(2)}:1)`),
+                  entry.format_tag && ce("span", { className: "vra-ratio" }, ` · format tag ${entry.format_tag}`)
                 )
               ),
               ce("span", {

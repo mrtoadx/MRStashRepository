@@ -1,13 +1,13 @@
 name: MRStashVRTagger
-description: Audits scenes for the "Virtual Reality" tag based on aspect ratio. Wide videos should be tagged; tagged videos that aren't wide enough get flagged for removal.
-version: 1.0.0
+description: Audits scenes for the "Virtual Reality" tag. A scene with an MRStash format tag (VR180, VR180TB, VR180Fisheye, VR360, VR360TB, VR360Mono) is VR and one with a flat format tag (3D-SBS-Half, 3D-SBS-Full, Flat) isn't, whatever its aspect; otherwise wide videos should be tagged and tagged videos that aren't wide enough get flagged for removal.
+version: 1.1.0
 exec:
   - python3
   - "{pluginDir}/MRStashVRTagger.py"
 interface: raw
 tasks:
   - name: Audit VR Tags
-    description: Scans all scenes and reports which need the VR tag added or removed based on aspect ratio.
+    description: Scans all scenes and reports which need the VR tag added or removed, by MRStash format tag or else by aspect ratio.
     defaultArgs:
       mode: Audit VR Tags
 ui:
@@ -24,7 +24,7 @@ settings:
     type: STRING
   vr_aspect_ratio:
     displayName: VR Aspect Ratio Threshold
-    description: Minimum width/height ratio for a video to count as VR (default 1.9, since most VR is 2:1 or wider).
+    description: Minimum width/height ratio for a video to count as VR (default 1.9, since most VR is 2:1 or wider). Not used for scenes with an MRStash format tag.
     type: STRING
   ignore_tag_name:
     displayName: Ignore Tag Name
