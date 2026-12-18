@@ -156,6 +156,10 @@
 
   function closeModal() {
     if (_modalRoot && ReactDOM) ReactDOM.unmountComponentAtNode(_modalRoot);
+    // Give focus back to the icon that opened the modal, then update its badge
+    // in place (replacing the button would drop that focus again).
+    const btn = document.getElementById("vra-nav-btn");
+    if (btn) btn.focus({ preventScroll: true });
     refreshNavButton();
   }
 
@@ -192,10 +196,19 @@
       return ignoreTagIdRef.current;
     }
 
+    // Re-run poll timer; cleared on unmount so a poll started before the modal
+    // was closed doesn't keep fetching and setting state on a dead component.
+    const pollRef = React.useRef(null);
+    const mountedRef = React.useRef(true);
+
     useEffect(() => {
       document.body.style.overflow = "hidden";
-      loadAudit().then(d => { setAudit(d); setLoading(false); });
-      return () => { document.body.style.overflow = ""; };
+      loadAudit().then(d => { if (mountedRef.current) { setAudit(d); setLoading(false); } });
+      return () => {
+        mountedRef.current = false;
+        if (pollRef.current) clearInterval(pollRef.current);
+        document.body.style.overflow = "";
+      };
     }, []);
 
     async function reRun() {
@@ -204,19 +217,34 @@
       // Poll for new audit.json (look for a newer generated_at)
       const oldStamp = audit && audit.generated_at;
       let attempts = 0;
+      let checking = false;
+      if (pollRef.current) clearInterval(pollRef.current);
+      const stop = () => { clearInterval(iv); if (pollRef.current === iv) pollRef.current = null; };
       const iv = setInterval(async () => {
-        attempts++;
-        const fresh = await fetchAudit();
-        if (fresh && fresh.generated_at && fresh.generated_at !== oldStamp) {
-          clearInterval(iv);
-          tagIdRef.current = null;
-          setAudit(await pruneAudit(fresh));
-          setRunning(false);
-          setDoneIds({});
-          setIgnoredIds({});
+        if (checking) return; // a slow fetch/prune is still in flight
+        checking = true;
+        try {
+          attempts++;
+          const fresh = await fetchAudit();
+          if (!mountedRef.current) return stop();
+          if (fresh && fresh.generated_at && fresh.generated_at !== oldStamp) {
+            stop();
+            const pruned = await pruneAudit(fresh);
+            if (!mountedRef.current) return;
+            // Rows are keyed by scene id, so React keeps the DOM of scenes still
+            // listed: filter, scroll, focus and selection inside them survive.
+            tagIdRef.current = null;
+            setAudit(pruned);
+            setRunning(false);
+            setDoneIds({});
+            setIgnoredIds({});
+            refreshNavButton();
+          } else if (attempts > 600) { stop(); setRunning(false); }
+        } finally {
+          checking = false;
         }
-        if (attempts > 600) { clearInterval(iv); setRunning(false); }
       }, 1000);
+      pollRef.current = iv;
     }
 
     async function applyOne(entry) {
@@ -386,12 +414,12 @@
 
   const btn = document.createElement("button");
   btn.id = "vra-nav-btn";
-  btn.title = `VR Audit: ${total} scene${total !== 1 ? "s" : ""} need attention`;
   btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
     <rect x="2" y="7" width="20" height="11" rx="3"></rect>
     <circle cx="8" cy="12.5" r="2"></circle>
     <circle cx="16" cy="12.5" r="2"></circle>
-  </svg>${total > 0 ? `<span class="vra-badge-count">${total}</span>` : ""}`;
+  </svg>`;
+  setNavBadge(btn, total);
   btn.style.cssText = [
     "background:transparent","border:none","color:#aaa","cursor:pointer",
     "padding:6px","display:inline-flex","align-items:center",
@@ -412,10 +440,30 @@
   }
 }
 
-  // Rebuild the button so its badge reflects changes made in the modal
-  function refreshNavButton() {
-    document.querySelectorAll("#vra-nav-btn").forEach(el => el.remove());
-    return injectNavButton();
+  function setNavBadge(btn, total) {
+    btn.title = `VR Audit: ${total} scene${total !== 1 ? "s" : ""} need attention`;
+    let badge = btn.querySelector(".vra-badge-count");
+    if (total > 0) {
+      if (!badge) {
+        badge = document.createElement("span");
+        badge.className = "vra-badge-count";
+        btn.appendChild(badge);
+      }
+      if (badge.textContent !== String(total)) badge.textContent = String(total);
+    } else if (badge) {
+      badge.remove();
+    }
+  }
+
+  // Update the badge so it reflects changes made in the modal. The existing
+  // button is patched in place rather than rebuilt, so keyboard focus and
+  // hover state on it survive the refresh.
+  async function refreshNavButton() {
+    const btn = document.getElementById("vra-nav-btn");
+    if (!btn || !btn.isConnected) return injectNavButton();
+    const audit = await loadAudit();
+    if (!audit) { btn.remove(); return; }
+    setNavBadge(btn, audit.needs_add.length + audit.needs_remove.length);
   }
 
   setTimeout(injectNavButton, 800);

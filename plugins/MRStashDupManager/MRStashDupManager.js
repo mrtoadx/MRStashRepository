@@ -196,6 +196,7 @@
   function pollUntilDone(filename, onUpdate, onDone, onError, intervalMs, maxMs) {
     const start = Date.now();
     const limit = maxMs || 600_000;
+    let last = null;
     const iv = setInterval(async () => {
       if (Date.now() - start > limit) {
         clearInterval(iv);
@@ -205,7 +206,13 @@
       try {
         const data = await fetchAssetJSON(filename);
         if (!data) return;
-        onUpdate(data);
+        // Only push a state update when the status actually changed, so an
+        // unchanged poll doesn't re-render the modal (keeps selection/focus).
+        const sig = JSON.stringify(data);
+        if (sig !== last) {
+          last = sig;
+          onUpdate(data);
+        }
         if (data.status === "done" || data.status === "error") {
           clearInterval(iv);
           if (data.status === "done") onDone(data);
@@ -556,17 +563,26 @@
     const [duration, setDuration] = useState(DEFAULT_DURATION);
     const [keeperOverrides, setKeeperOverrides] = useState({}); // group_id -> scene_id
     const cancelRef = useRef(null);
+    // The saved report loads asynchronously after the modal opens. If the user
+    // has already started a scan or picked criteria by then, it must not
+    // overwrite their choices or yank the view back to the old report.
+    const startedRef = useRef(false);
+    const touchedCriteriaRef = useRef(false);
 
     useEffect(() => {
       document.body.style.overflow = "hidden";
       fetchAssetJSON("dup_report.json")
         .then((data) => {
+          if (startedRef.current) return;
           if (data && data.status === "done" && (data.groups || []).length > 0) {
             setReport(data);
             setPhase("review");
-            // Reflect the criteria the existing report was built with, if present.
-            if (data.settings && data.settings.accuracy) setAccuracy(data.settings.accuracy);
-            if (data.settings && data.settings.duration) setDuration(data.settings.duration);
+            // Reflect the criteria the existing report was built with, if present
+            // (unless the user already changed them).
+            if (!touchedCriteriaRef.current) {
+              if (data.settings && data.settings.accuracy) setAccuracy(data.settings.accuracy);
+              if (data.settings && data.settings.duration) setDuration(data.settings.duration);
+            }
           }
         })
         .catch(() => {});
@@ -577,6 +593,7 @@
     }, []);
 
     async function handleScan() {
+      startedRef.current = true;
       if (cancelRef.current) cancelRef.current();
       setPhase("scanning");
       setScanStatus({ status: "running", message: "Starting scan…", progress: 0 });
@@ -733,7 +750,7 @@
                 className: "dm-select",
                 value: accuracy,
                 disabled: phase === "scanning" || busy,
-                onChange: (e) => setAccuracy(e.target.value),
+                onChange: (e) => { touchedCriteriaRef.current = true; setAccuracy(e.target.value); },
                 title: "phash similarity: Exact=0, High=3, Medium=6, Low=8, Loose=12 (higher = looser matching, more false positives)",
               }, ACCURACY_OPTIONS.map((o) => ce("option", { key: o.value, value: o.value }, o.label)))
             ),
@@ -743,7 +760,7 @@
                 className: "dm-select",
                 value: duration,
                 disabled: phase === "scanning" || busy,
-                onChange: (e) => setDuration(e.target.value),
+                onChange: (e) => { touchedCriteriaRef.current = true; setDuration(e.target.value); },
                 title: "Only match scenes whose durations are within this window. 'Any' disables the duration filter.",
               }, DURATION_OPTIONS.map((o) => ce("option", { key: o.value, value: o.value }, o.label)))
             )

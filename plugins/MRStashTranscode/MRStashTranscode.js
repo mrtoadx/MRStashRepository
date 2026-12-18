@@ -50,6 +50,24 @@
 
   // ── Utility ────────────────────────────────────────────────────────────────
 
+  // Overlay props that close a modal only on a genuine backdrop click. A plain
+  // onClick with e.target === e.currentTarget also fires when a text-selection
+  // drag starts inside the box and ends over the backdrop, which closed the
+  // modal and threw away its state.
+  // The flag lives at module scope so a poll re-render between mousedown and
+  // click cannot reset it.
+  let _overlayPressed = false;
+  function overlayCloseProps(onClose) {
+    return {
+      onMouseDown: (e) => { _overlayPressed = e.target === e.currentTarget; },
+      onClick: (e) => {
+        const ok = _overlayPressed && e.target === e.currentTarget;
+        _overlayPressed = false;
+        if (ok) onClose();
+      },
+    };
+  }
+
   function sceneIdFromPath(pathname) {
     const m = pathname.match(/^\/scenes\/(\d+)/);
     return m ? m[1] : null;
@@ -336,7 +354,7 @@
     const fmtDur  = s => { const h=Math.floor(s/3600),m=Math.floor((s%3600)/60); return h>0?`${h}h ${m}m`:`${m}m`; };
     const crfLabel = c => c<=20?"near-lossless":c<=24?"high quality":c<=28?"balanced":c<=32?"smaller":"aggressive";
 
-    return ce("div", { className: "st-modal-overlay", onClick: e => { if (e.target===e.currentTarget) onClose(); } },
+    return ce("div", Object.assign({ className: "st-modal-overlay" }, overlayCloseProps(onClose)),
         ce("div", { className: "st-modal-box" },
             ce("div", { className: "st-modal-header" },
                 ce("h2", null, "Batch Transcode"),
@@ -710,7 +728,9 @@
       }
       const cancel = await pollDryRunResults(
           scene.id,
-          (data) => { setDryRunResults(data); setPhase("dryrun-done"); setStatusMsg(""); },
+          // Stamp the cache-buster once per result; computing it in render would
+          // reload the comparison images on every poll tick / keystroke.
+          (data) => { setDryRunResults(Object.assign({}, data, { _t: Date.now() })); setPhase("dryrun-done"); setStatusMsg(""); },
           (attempts) => { setStatusMsg(`Encoding sample… (${Math.round(attempts / 2)}s)`); },
           (err) => { setPhase("error"); setStatusMsg(err); }
       );
@@ -816,10 +836,7 @@
     }
     const sameFamily = codecFamily(effectiveSource) === codecFamily(targetCodec);
 
-    return ce("div", {
-          className: "st-modal-overlay",
-          onClick: (e) => { if (e.target === e.currentTarget) onClose(); },
-        },
+    return ce("div", Object.assign({ className: "st-modal-overlay" }, overlayCloseProps(onClose)),
         ce("div", { className: "st-modal-box" },
             ce("div", { className: "st-modal-header" },
                 ce("h2", null, "MRStashTranscode"),
@@ -984,7 +1001,7 @@
                         ce("div", { className: "st-compare-panel panel-before" },
                             ce("div", { className: "st-compare-label" }, "H.264 — Original"),
                             ce("img", {
-                              src: `/plugin/MRStashTranscode/assets/${dryRunResults.before_thumb}?t=${Date.now()}`,
+                              src: `/plugin/MRStashTranscode/assets/${dryRunResults.before_thumb}?t=${dryRunResults._t}`,
                               alt: "before",
                               style: { cursor: "pointer" },
                               onClick: (e) => e.target.requestFullscreen && e.target.requestFullscreen(),
@@ -993,7 +1010,7 @@
                         ce("div", { className: "st-compare-panel panel-after" },
                             ce("div", { className: "st-compare-label" }, "H.265 — Sample"),
                             ce("img", {
-                              src: `/plugin/MRStashTranscode/assets/${dryRunResults.after_thumb}?t=${Date.now()}`,
+                              src: `/plugin/MRStashTranscode/assets/${dryRunResults.after_thumb}?t=${dryRunResults._t}`,
                               alt: "after",
                               style: { cursor: "pointer" },
                               onClick: (e) => e.target.requestFullscreen && e.target.requestFullscreen(),

@@ -254,9 +254,14 @@
     }
 
     function _applyState(el) {
-        el.setAttribute("style", `${BASE_STYLE};color:${_iconColor()}`);
-        el.setAttribute("title",      _iconTitle());
-        el.setAttribute("aria-label", _iconTitle());
+        // Write only what changed: this runs on every DOM mutation in Stash, and
+        // rewriting the style attribute wiped the hover background mid-hover.
+        const bg    = el.dataset.hover ? "rgba(255,255,255,.08)" : "transparent";
+        const style = `${BASE_STYLE};color:${_iconColor()};background:${bg}`;
+        const title = _iconTitle();
+        if (el.getAttribute("style") !== style)      el.setAttribute("style", style);
+        if (el.getAttribute("title") !== title)      el.setAttribute("title", title);
+        if (el.getAttribute("aria-label") !== title) el.setAttribute("aria-label", title);
 
         // Only touch the DOM when the value changes: watchNavbar's
         // MutationObserver (childList+subtree on body) calls back into here,
@@ -283,8 +288,8 @@
             e.preventDefault();
             openDeviceAuthModal();
         });
-        b.addEventListener("mouseenter", () => { b.style.background = "rgba(255,255,255,.08)"; });
-        b.addEventListener("mouseleave", () => { b.style.background = "transparent"; });
+        b.addEventListener("mouseenter", () => { b.dataset.hover = "1"; _applyState(b); });
+        b.addEventListener("mouseleave", () => { delete b.dataset.hover; _applyState(b); });
 
         return b;
     }
@@ -533,6 +538,18 @@
             new Promise((done) => setAsk({ title, lines, okLabel, danger, done }));
         const answer = (ok) => { if (ask) ask.done(ok); setAsk(null); };
         const busyRef = useRef(false);
+        const rootRef = useRef(null);
+
+        // True while the user has text selected inside the modal. The timer
+        // poll skips then (refreshes after the user's own actions still run): React patches changed text in place, and a
+        // rewritten text node (expiry countdown, "Last seen", drive free space)
+        // collapses a selection that starts or ends in it. Updates resume on
+        // the first poll after the selection is cleared.
+        function selectingInModal() {
+            const sel = window.getSelection && window.getSelection();
+            if (!sel || sel.isCollapsed || !rootRef.current) return false;
+            return rootRef.current.contains(sel.anchorNode) || rootRef.current.contains(sel.focusNode);
+        }
 
         async function refresh() {
             if (busyRef.current) return;
@@ -604,7 +621,7 @@
         useEffect(() => {
             document.body.style.overflow = "hidden";
             refresh();
-            const iv = setInterval(refresh, 3000);
+            const iv = setInterval(() => { if (!selectingInModal()) refresh(); }, 3000);
             return () => {
                 clearInterval(iv);
                 document.body.style.overflow = "";
@@ -975,6 +992,7 @@
 
         return ce("div", {
             className: "sda-modal-overlay",
+            ref: rootRef,
             onClick: (e) => { if (e.target === e.currentTarget && !ask) onClose(); },
         },
             confirmBox,

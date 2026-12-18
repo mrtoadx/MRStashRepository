@@ -433,10 +433,19 @@
     const [search, setSearch]             = useState("");
     const [appliedIds, setAppliedIds]     = useState(new Set());
     const cancelRef = useRef(null);
+    // Set once the user starts a scan, so a slow initial report load can't
+    // overwrite the scan in progress (or a newer report) with stale data.
+    const scanStartedRef = useRef(false);
+    // Where the current mouse press began; a click only closes the modal if
+    // the press also began on the backdrop. Otherwise dragging a text
+    // selection out of an input onto the backdrop would close the modal and
+    // throw away every edit and selection.
+    const pressOnBackdropRef = useRef(false);
 
     useEffect(() => {
       document.body.style.overflow = "hidden";
       fetchAssetJSON("sanitize_report.json").then(data => {
+        if (scanStartedRef.current) return;
         if (data && data.status === "done" && data.pending && data.pending.length > 0) {
           setReport(data);
           setSelected(new Set(data.pending.map(p => p.scene_id)));
@@ -444,7 +453,10 @@
           setPhase("review");
         }
       }).catch(() => {});
-      return () => { document.body.style.overflow = ""; };
+      return () => {
+        document.body.style.overflow = "";
+        if (cancelRef.current) cancelRef.current();
+      };
     }, []);
 
     function initStudioEnabled(pending) {
@@ -462,6 +474,7 @@
 
     async function handleScan() {
       if (cancelRef.current) cancelRef.current();
+      scanStartedRef.current = true;
       setPhase("scanning");
       setScanStatus({ status: "running", message: "Starting scan…", progress: 0 });
       setReport(null);
@@ -685,7 +698,15 @@
 
     // ── Render ────────────────────────────────────────────────────────────────
 
-    return ce("div", { className: "ss-overlay", onClick: e => { if (e.target === e.currentTarget) onClose(); } },
+    return ce("div", {
+      className: "ss-overlay",
+      onMouseDown: e => { pressOnBackdropRef.current = e.target === e.currentTarget; },
+      onClick: e => {
+        const pressOnBackdrop = pressOnBackdropRef.current;
+        pressOnBackdropRef.current = false;
+        if (pressOnBackdrop && e.target === e.currentTarget) onClose();
+      },
+    },
       ce("div", { className: "ss-modal" },
 
         // Header
