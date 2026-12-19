@@ -1,5 +1,11 @@
 /**
- * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.10.0
+ * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.10.1
+ *
+ * Changelog v0.10.1
+ * -----------------
+ * - Plugin tools: Transcode Scene accepts the "container" argument
+ *   (MRStashTranscode 1.5.0+), so the iPhone app can convert a scene iOS
+ *   can't play into an iOS-compatible .mp4.
  *
  * Changelog v0.10.0
  * -----------------

@@ -1,6 +1,6 @@
 name: MRStashTranscode
 description: Transcodes h264 scenes to h265. Adds a codec badge to scene pages with a one-click transcode workflow.
-version: 1.4.0
+version: 1.5.0
 exec:
   - python3
   - "{pluginDir}/MRStashTranscode.py"
@@ -19,7 +19,7 @@ tasks:
     defaultArgs:
       mode: Probe
   - name: Transcode Scene
-    description: Transcodes a single scene by ID.
+    description: Transcodes a single scene by ID. Arg container=mp4 writes an iOS-compatible .mp4 (h264/h265 streams are remuxed, others re-encoded; Opus/Vorbis/FLAC audio to AAC).
     defaultArgs:
       mode: Transcode Scene
 ui:

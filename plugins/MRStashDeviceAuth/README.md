@@ -181,7 +181,9 @@ for headsets** in Stash. While it is on:
 - `/plugins/run` starts only the tasks listed in `PLUGIN_TOOLS` in
   `MRStashDeviceAuth_sidecar.py`, with only the listed arguments. The headset
   always transcodes to a new file (`copy_to_new` is forced on); it never
-  overwrites an original.
+  overwrites an original. Transcode Scene also takes `container=mp4`
+  (MRStashTranscode 1.5.0+), which the iPhone app sends to turn a file iOS
+  can't play into an iOS-compatible `.mp4`.
 - `/graphql` also accepts `tagCreate`, `bulkSceneUpdate`, `bulkImageUpdate` and
   `bulkGalleryUpdate` from paired devices (`PLUGIN_TOOL_MUTATIONS`). The
   plugins' own UIs use these to create tags and tag everything under a folder.

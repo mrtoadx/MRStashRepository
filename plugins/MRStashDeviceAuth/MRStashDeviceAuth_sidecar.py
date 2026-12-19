@@ -2089,7 +2089,8 @@ PLUGIN_TOOLS = {
                    "Probe": ("scene_id",),
                    "Dry Run": ("scene_id", "crf"),
                    # copy_to_new is forced on: a headset never overwrites the original file.
-                   "Transcode Scene": ("scene_id", "crf", "target_codec", "source_codec")},
+                   # container=mp4 (MRStashTranscode 1.5.0+): an iOS-compatible .mp4 for the iPhone app.
+                   "Transcode Scene": ("scene_id", "crf", "target_codec", "source_codec", "container")},
         "assets": re.compile(r"^(probe|dryrun|transcode|progress)_\d+\.json$"),
     },
 }

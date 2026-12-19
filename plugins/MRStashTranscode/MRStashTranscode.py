@@ -65,6 +65,20 @@ def ffprobe_stream(path):
     return None
 
 
+def ffprobe_audio_codec(path):
+    """Codec of the first audio stream ("" when there is none or ffprobe fails)."""
+    try:
+        r = subprocess.run([
+            "ffprobe", "-v", "quiet", "-print_format", "json",
+            "-show_streams", "-select_streams", "a:0", path,
+        ], capture_output=True, text=True)
+        streams = json.loads(r.stdout).get("streams", [])
+        return (streams[0].get("codec_name") or "").lower() if streams else ""
+    except Exception as e:
+        print(f"ffprobe (audio) failed: {e}", flush=True)
+    return ""
+
+
 def resolution_label(width, height):
     """Human-ish resolution tag for filenames, keyed off height."""
     try:
@@ -84,11 +98,59 @@ def resolution_label(width, height):
     return f"{h}p" if h else "unknown"
 
 
-def build_output_path(input_path, width, height, codec_tag):
-    """Append _<resolution>_<codec> before the extension."""
-    base, ext = os.path.splitext(input_path)
+def build_output_path(input_path, width, height, codec_tag, ext=None):
+    """Append _<resolution>_<codec> before the extension (or a new extension)."""
+    base, old_ext = os.path.splitext(input_path)
     res = resolution_label(width, height)
-    return f"{base}_{res}_{codec_tag}{ext}"
+    return f"{base}_{res}_{codec_tag}{ext or old_ext}"
+
+
+# container=mp4 ("iOS compatible", used by the MR Stash iPhone app for files iOS
+# can't play): an .mp4 that AVPlayer plays. MKV/WebM/AVI/WMV/FLV/... and VP9,
+# AV1, MPEG-4 Part 2, WMV... sources are re-encoded to the target codec (h265 by
+# default, tagged hvc1, which Apple players require for HEVC in MP4); an
+# h264/h265 video stream in the wrong container is only remuxed (no re-encode).
+# Audio iOS can't decode (Opus, Vorbis, WMA, DTS, FLAC...) becomes AAC.
+IOS_CONTAINERS = {"mp4": ".mp4"}
+IOS_VIDEO_COPY = {"h264", "avc", "avc1", "hevc", "h265", "hvc1"}
+IOS_AUDIO_COPY = {"aac", "mp3", "alac", "ac3", "eac3"}
+
+
+def codec_family(codec):
+    c = (codec or "").lower()
+    if c in ("h264", "avc", "avc1"):
+        return "h264"
+    if c in ("hevc", "h265", "hvc1", "hev1"):
+        return "h265"
+    return c
+
+
+# Pixel formats Apple's decoders take without a re-encode (4:4:4 / 4:2:2 h264 don't play).
+IOS_PIX_FMTS = {"h264": {"yuv420p", "yuvj420p"}, "h265": {"yuv420p", "yuvj420p", "yuv420p10le"}}
+
+
+def ios_output_args(source_codec, audio_codec, profile, crf=28, pix_fmt=""):
+    """ffmpeg arguments (between -i and the output) for container=mp4.
+    Returns (args, remux, codec_tag)."""
+    family = codec_family(source_codec)
+    remux = family in IOS_PIX_FMTS and (not pix_fmt or pix_fmt in IOS_PIX_FMTS[family])
+    args = ["-map", "0:v:0", "-map", "0:a:0?"]
+    if remux:
+        args += ["-c:v", "copy"]
+        tag = family
+    else:
+        preset = "8" if profile["encoder"] == "libsvtav1" else "medium"
+        args += ["-c:v", profile["encoder"], "-preset", preset, "-crf", str(crf),
+                 "-pix_fmt", "yuv420p", *profile["extra"]]
+        tag = profile["tag"]
+    if tag == "h265":
+        args += ["-tag:v", "hvc1"]
+    if not audio_codec or audio_codec in IOS_AUDIO_COPY:
+        args += ["-c:a", "copy"]
+    else:
+        args += ["-c:a", "aac", "-b:a", "192k"]
+    args += ["-movflags", "+faststart"]
+    return args, remux, tag
 
 
 # Maps the UI/codec keyword to ffmpeg encoder settings and the codec tag
@@ -109,8 +171,10 @@ def resolve_codec(target):
 
 
 def ffmpeg_transcode(input_path, output_path, extra_args=None, crf=28,
-                      duration_secs=None, progress_path=None, target_codec="h265"):
-    """Run ffmpeg. Writes progress JSON to progress_path if provided."""
+                      duration_secs=None, progress_path=None, target_codec="h265",
+                      output_args=None):
+    """Run ffmpeg. Writes progress JSON to progress_path if provided.
+    output_args replaces the default video/audio arguments (container=mp4)."""
     profile = resolve_codec(target_codec)
     # x264/x265 take named presets; SVT-AV1 takes a numeric 0-13 (8 ~ medium).
     preset = "8" if profile["encoder"] == "libsvtav1" else "medium"
@@ -119,10 +183,15 @@ def ffmpeg_transcode(input_path, output_path, extra_args=None, crf=28,
         "-progress", "pipe:1",   # write progress to stdout in key=value format
         "-nostats",               # suppress normal stats on stderr
         "-i", input_path,
-        "-c:v", profile["encoder"], "-preset", preset, "-crf", str(crf),
-        *profile["extra"],
-        "-c:a", "copy",
     ]
+    if output_args is not None:
+        cmd += list(output_args)
+    else:
+        cmd += [
+            "-c:v", profile["encoder"], "-preset", preset, "-crf", str(crf),
+            *profile["extra"],
+            "-c:a", "copy",
+        ]
     if extra_args:
         cmd.extend(extra_args)
     cmd.append(output_path)
@@ -387,6 +456,13 @@ def task_transcode_scene(url, apikey, args):
     copy_to_new = str(args.get("copy_to_new", "true")).lower() in ("1", "true", "yes")
     # source_codec: optional override from the live probe (UI trusts probe over DB).
     source_override = (args.get("source_codec", "") or "").lower()
+    # container: "mp4" makes an iOS-compatible .mp4 (see IOS_CONTAINERS); empty keeps the source's.
+    container = (args.get("container", "") or "").lower().strip()
+    if container and container not in IOS_CONTAINERS:
+        print(f"Error: unsupported container {container!r} (supported: {', '.join(IOS_CONTAINERS)}).", flush=True)
+        _write_transcode_status(scene_id or "0", {"scene_id": scene_id, "status": "error",
+                                                  "error": f"Unsupported container {container}"})
+        sys.exit(1)
 
     if not scene_id:
         print("Error: No scene_id provided.", flush=True)
@@ -411,8 +487,32 @@ def task_transcode_scene(url, apikey, args):
     profile = resolve_codec(target_codec)
     target_tag = profile["tag"]
 
+    output_args, remux, out_ext = None, False, None
+    if container:
+        # The live codec decides between remux and re-encode (Stash's value can be stale).
+        live_probe = ffprobe_stream(input_path) or {}
+        live = live_probe.get("codec_name")
+        if live and not source_override:
+            source_codec = live.lower()
+        out_ext = IOS_CONTAINERS[container]
+        in_ext = os.path.splitext(input_path)[1].lower()
+        pix_ok = (live_probe.get("pix_fmt") or "yuv420p").lower() in IOS_PIX_FMTS.get(codec_family(source_codec), ())
+        if pix_ok and in_ext in (".mp4", ".m4v", ".mov"):
+            msg = f"Already {source_codec} in {in_ext}; iOS can play it. Skipping."
+            print(msg, flush=True)
+            _write_transcode_status(scene_id, {"scene_id": scene_id, "status": "done",
+                                               "note": msg, "output": input_path})
+            return
+        output_args, remux, target_tag = ios_output_args(
+            source_codec, ffprobe_audio_codec(input_path), profile, crf,
+            (live_probe.get("pix_fmt") or "").lower())
+        if not copy_to_new and out_ext != in_ext:
+            # A new extension means a new path: never delete the original for it.
+            print("container changes the extension; writing a new file next to the original.", flush=True)
+            copy_to_new = True
+
     # No-op guard: don't re-encode into the same codec family.
-    same_family = (
+    same_family = not container and (
         {source_codec, target_tag} <= {"h264", "avc"} or
         {source_codec, target_tag} <= {"h265", "hevc"} or
         (source_codec == "av1" and target_tag == "av1")
@@ -434,7 +534,7 @@ def task_transcode_scene(url, apikey, args):
 
     if copy_to_new:
         # New sibling file: name_<res>_<codec>.ext
-        output_path = build_output_path(input_path, width, height, target_tag)
+        output_path = build_output_path(input_path, width, height, target_tag, out_ext)
         if os.path.exists(output_path):
             print(f"Output already exists: {output_path}", flush=True)
             _write_transcode_status(scene_id, {"scene_id": scene_id, "status": "done",
@@ -461,16 +561,17 @@ def task_transcode_scene(url, apikey, args):
         "scene_id": scene_id, "status": "running",
         "input": input_path, "output": final_path,
         "crf": crf, "target_codec": target_tag,
-        "copy_to_new": copy_to_new,
+        "copy_to_new": copy_to_new, "container": container or None, "remux": remux,
     })
     print(f"Transcoding scene {scene_id}: {input_path} -> {final_path} "
-          f"[{source_codec}->{target_tag}] CRF={crf} copy_to_new={copy_to_new} "
+          f"[{source_codec}->{target_tag}{' remux' if remux else ''}] CRF={crf} copy_to_new={copy_to_new} "
+          f"container={container or 'same'} "
           f"duration={duration_secs}s", flush=True)
 
     returncode, elapsed = ffmpeg_transcode(
         input_path, encode_target, crf=crf,
         duration_secs=duration_secs, progress_path=progress_path,
-        target_codec=target_codec,
+        target_codec=target_codec, output_args=output_args,
     )
 
     if returncode != 0 or not os.path.exists(encode_target):
@@ -501,7 +602,7 @@ def task_transcode_scene(url, apikey, args):
         "input": input_path, "output": final_path,
         "crf": crf, "elapsed": elapsed, "output_size": output_size,
         "target_codec": target_tag, "copy_to_new": copy_to_new,
-        "replaced_original": replace_original,
+        "replaced_original": replace_original, "container": container or None, "remux": remux,
     })
     print(f"Done in {elapsed}s: {final_path}", flush=True)
     if replace_original:
