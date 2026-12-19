@@ -1,10 +1,11 @@
 (function () {
   "use strict";
 
-  // MRStash Sourcerer: a wand button in Stash's navbar opens a modal with two tabs.
+  // MRStash Sourcerer: a wand button in Stash's navbar opens a modal with three tabs.
   //   Civitai Info  fill scenes from Civitai Collection Sync's .json sidecars: options,
   //                 a preview of every change, then apply all or a selection.
   //   Folder Tags   tag everything under a library folder; saved rules tag new files on scan.
+  //   Collections   the Civitai collection sync: API key, collections, progress, pacing.
   // The Python side (MRStashSourcerer.py) does the Civitai work as plugin tasks and writes
   // civitai_status.json / civitai_report.json into assets/, which this polls.
 
@@ -37,12 +38,13 @@
 
   async function runPluginTask(taskName, args) {
     const list = Object.entries(args || {}).map(([key, v]) => ({ key, value: { str: String(v) } }));
-    await gqlQuery(
+    const d = await gqlQuery(
       `mutation RunPluginTask($plugin_id: ID!, $task_name: String!, $args: [PluginArgInput!]) {
         runPluginTask(plugin_id: $plugin_id, task_name: $task_name, args: $args)
       }`,
       { plugin_id: PLUGIN_ID, task_name: taskName, args: list }
     );
+    return d && d.runPluginTask;    // the job id
   }
 
   async function fetchAssetJSON(filename) {
@@ -77,6 +79,7 @@
   }
 
   // configurePlugin replaces the plugin's whole settings map, so always merge.
+  // A patch value of undefined removes that setting (JSON drops it), so it falls back to its default.
   async function savePluginSettings(patch) {
     const cfg = await loadPluginConfig();
     await gqlQuery(
@@ -871,11 +874,798 @@
     );
   }
 
+  // ══ Collections tab ═══════════════════════════════════════════════════════════
+  // The in-Stash Civitai collection sync (civitai_sync.py). The engine runs as plugin tasks;
+  // this tab reads the files it writes into assets/ (no secrets in them) and Stash's job queue:
+  //   civitai_sync.json         every collection's size, files on disk, backoff, last run; the loop
+  //   civitai_sync_status.json  the running sync task (and the small tasks' results, by run_id)
+  //   civitai_collections.json  the account's collections from the last "List"
+  // Collection on/off, folder and limit are edited straight in the civitai_sync_collections
+  // setting, so they don't wait for the sync to step aside. Adding by link runs the Add task,
+  // which looks the collection up on Civitai.
+
+  const SYNC_VIEW_FILE = "civitai_sync.json";
+  const SYNC_STATUS_FILE = "civitai_sync_status.json";
+  const SYNC_LIST_FILE = "civitai_collections.json";
+  const IMPORT_FILE = "civitai_import.json";
+  const IMPORT_TASK = "Import from Civitai Collection Sync";
+  const IMPORT_STATE_SETTING = "civitai_sync_import_state";
+  const IMPORT_MAP_SETTING = "civitai_sync_import_map";
+  const KEY_SETTING = "civitai_api_key";
+  const COLLECTIONS_SETTING = "civitai_sync_collections";
+  const LOOP_TASK = "Sync Civitai collections (keeps running)";
+  const ONCE_TASK = "Sync Civitai collections once";
+  const STALE_SECONDS = 15 * 60;
+  const SYNCABLE = ["Image", "Post"];
+
+  // The pacing settings: [key, label, kind, default shown as placeholder, hint].
+  const PACING = [
+    ["civitai_sync_interval_hours", "Hours between rounds", "number", "6", "at least 0.25"],
+    ["civitai_sync_max_files", "Max new files per collection per round", "number", "300", "0 = no cap"],
+    ["civitai_sync_file_sleep", "Seconds before each file", "range", "4-10", "a number or a range like 4-10"],
+    ["civitai_sync_api_sleep", "Seconds between API calls", "range", "2-5", "a number or a range"],
+    ["civitai_sync_rate", "Bandwidth cap per download", "rate", "2M", "bytes a second: 500k, 1.5M; 0 = none"],
+    ["civitai_sync_sleep_429", "Wait after a 429 inside a run (s)", "number", "120", "random up to 3×"],
+    ["civitai_sync_pause_between", "Pause between collections (s)", "number", "30", ""],
+    ["civitai_sync_max_backfill", "Max metadata backfills per round", "number", "200", "files already on disk; 0 = none"],
+  ];
+  const PACING_FLAGS = [
+    ["civitai_sync_pg_only", "PG only (off = every rating)"],
+    ["civitai_sync_no_workflows", "Don't save ComfyUI workflows"],
+    ["civitai_sync_no_scan", "Don't ask Stash to scan new files"],
+  ];
+
+  function validRange(v) {
+    const m = String(v).trim().match(/^(\d+(?:\.\d+)?)(?:\s*-\s*(\d+(?:\.\d+)?))?$/);
+    return !!m && (m[2] === undefined || parseFloat(m[2]) >= parseFloat(m[1]));
+  }
+  function validRate(v) {
+    return /^(0|none|off|-|\d+(\.\d+)?\s*[kKmMgG]?[bB]?)$/.test(String(v).trim());
+  }
+  function asFlag(v) {
+    return typeof v === "string" ? ["1", "true", "yes", "on"].includes(v.trim().toLowerCase()) : !!v;
+  }
+
+  // The civitai_sync_collections setting as the raw list (unknown fields are kept on save).
+  function rawCollections(cfg) {
+    try {
+      const v = cfg && cfg[COLLECTIONS_SETTING];
+      const list = typeof v === "string" ? (v.trim() ? JSON.parse(v) : []) : v;
+      return Array.isArray(list) ? list.filter(c => c && /^\d+$/.test(String(c.id || "").trim())) : [];
+    } catch (_) {
+      WARN("civitai_sync_collections setting is not valid JSON; ignoring it");
+      return [];
+    }
+  }
+  function normCollection(c) {
+    const lim = c.max_files;
+    return { ...c, id: String(c.id).trim(), name: c.name || `Collection ${c.id}`, type: c.type || "Image",
+      folder: String(c.folder || ""), enabled: c.enabled !== false && asFlag(c.enabled === undefined ? true : c.enabled),
+      max_files: lim === null || lim === undefined || lim === "" || isNaN(Number(lim)) || Number(lim) < 0 ? null : Math.floor(Number(lim)) };
+  }
+
+  // Same as civitai_sync.slug(): a collection name as a folder name.
+  function folderSlug(name) {
+    const s = String(name || "").replace(/[^\p{L}\p{N}_\- ]+/gu, "").trim().replace(/\s+/g, " ");
+    return s.slice(0, 80) || "collection";
+  }
+  function joinPath(dir, name) { return String(dir).replace(/\/+$/, "") + "/" + name; }
+
+  function num(n) { return Number(n || 0).toLocaleString(); }
+  // "5 min ago" / "in 2 h"
+  function ago(t) {
+    if (!t) return "never";
+    const s = Math.round(Date.now() / 1000 - t), a = Math.abs(s);
+    const txt = a < 90 ? `${a} s` : a < 5400 ? `${Math.round(a / 60)} min` : a < 172800 ? `${(a / 3600).toFixed(1)} h` : `${Math.round(a / 86400)} d`;
+    return s >= 0 ? `${txt} ago` : `in ${txt}`;
+  }
+  function clock(t) {
+    if (!t) return "";
+    const d = new Date(t * 1000);
+    const sameDay = d.toDateString() === new Date().toDateString();
+    return sameDay ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+                   : d.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+  }
+
+  async function fetchJobs() {
+    try {
+      const d = await gqlQuery(`query { jobQueue { id status description progress } }`);
+      return d.jobQueue || [];
+    } catch (_) { return null; }   // unknown: don't guess from it
+  }
+  const isTaskJob = (j, task) => String(j.description || "").includes(task);
+
+  // What the scheduled sync is doing, from the job queue (the truth while Stash is up) and the
+  // loop's heartbeat in civitai_sync.json. kind: running | queued | once | handover | stalled | stopped | unknown.
+  function syncState(view, jobs, now) {
+    now = now || Date.now() / 1000;
+    const loop = (view && view.loop) || {};
+    const list = jobs || [];
+    const loopJob = list.find(j => isTaskJob(j, LOOP_TASK) && j.status === "RUNNING") || list.find(j => isTaskJob(j, LOOP_TASK));
+    const onceJob = list.find(j => isTaskJob(j, ONCE_TASK));
+    const fresh = loop.heartbeat && now - loop.heartbeat < STALE_SECONDS;
+    if (loopJob && loopJob.status === "RUNNING") {
+      return { kind: "running", live: true, label: "Scheduled sync is running", detail: loop.state === "waiting" && loop.message ? `Waiting: ${loop.message}.` : "" };
+    }
+    if (loopJob) return { kind: "queued", label: "Scheduled sync is queued", detail: "It starts when the Stash tasks ahead of it finish." };
+    if (onceJob) {
+      return { kind: "once", live: onceJob.status === "RUNNING", label: onceJob.status === "RUNNING" ? "Syncing one round now" : "One round is queued",
+        detail: loop.wanted ? "" : "The scheduled sync is paused; this round ends by itself." };
+    }
+    if (!view) return { kind: "unknown", label: "Sync status not known yet", detail: "Press Refresh to read it." };
+    if (loop.wanted && jobs === null) {
+      return fresh ? { kind: "running", label: "Scheduled sync is on", detail: `Last heard from ${ago(loop.heartbeat)}.` }
+                   : { kind: "stalled", label: "Scheduled sync should be running but has gone quiet",
+                       detail: `Last heard from ${ago(loop.heartbeat)}. Press Resume to start it again.` };
+    }
+    if (loop.wanted && fresh) {
+      return { kind: "handover", label: "Scheduled sync is stepping aside",
+        detail: "It let other Stash tasks go first and queues itself again after them." };
+    }
+    if (loop.wanted) {
+      return { kind: "stalled", label: "Scheduled sync should be running but isn't",
+        detail: `Last heard from ${ago(loop.heartbeat)} (Stash restarted, or the task was cancelled). Press Resume, ` +
+                "or it restarts by itself on the next scan that adds a file." };
+    }
+    return { kind: "stopped", label: "Scheduled sync is paused",
+      detail: `Press Resume to start it. It is the "${LOOP_TASK}" task, so Settings → Tasks → Plugin Tasks starts it too.` };
+  }
+
+  // Runs a short sync task and resolves with its status (or null if it finished without
+  // writing one we could see: a sync task may overwrite the status file straight after).
+  // Rejects with the task's error. alive() false stops waiting quietly (tab closed).
+  function runSyncTask(task, args, { alive, onWait } = {}) {
+    return new Promise(async (resolve, reject) => {
+      const runId = newRunId();
+      let jobId;
+      try { jobId = await runPluginTask(task, { ...(args || {}), run_id: runId }); }
+      catch (e) { reject(new Error(`Couldn't start "${task}": ${e.message}`)); return; }
+      const start = Date.now();
+      let n = 0, gone = 0;
+      const tick = async () => {
+        if (alive && !alive()) return;
+        const s = await fetchAssetJSON(SYNC_STATUS_FILE).catch(() => null);
+        if (s && s.run_id === runId && s.status === "done") { resolve(s); return; }
+        if (s && s.run_id === runId && s.status === "error") { reject(new Error(s.message || `"${task}" failed`)); return; }
+        if (jobId && ++n % 3 === 0) {
+          const jobs = await fetchJobs();
+          if (jobs) {
+            const mine = jobs.find(j => String(j.id) === String(jobId));
+            if (!mine) { if (++gone >= 2) { resolve(null); return; } }
+            else {
+              gone = 0;
+              if (mine.status === "READY" && onWait) onWait(jobs.some(j => isTaskJob(j, LOOP_TASK) || isTaskJob(j, ONCE_TASK)));
+            }
+          }
+        }
+        if (Date.now() - start > 20 * 60 * 1000) {
+          reject(new Error(`"${task}" hasn't finished after 20 minutes. It may still be queued; see Settings → Tasks.`));
+          return;
+        }
+        setTimeout(tick, 700);
+      };
+      setTimeout(tick, 500);
+    });
+  }
+
+  // ── Folder picker (in-page dialog over the Stash library tree) ────────────────
+
+  function useFolderPicker() {
+    const [pending, setPending] = useState(null);
+    const pick = opts => new Promise(done => setPending({ ...(opts || {}), done }));
+    const dialog = pending && ce(FolderPickerDialog, {
+      ...pending, onAnswer: p => { setPending(null); pending.done(p); },
+    });
+    return [pick, dialog];
+  }
+
+  function FolderPickerDialog({ title, name, current, suggested, onAnswer }) {
+    const [roots, setRoots] = useState(null);
+    const [error, setError] = useState("");
+    const [childrenById, setChildrenById] = useState({});
+    const [expanded, setExpanded] = useState(new Set());
+    const [selected, setSelected] = useState(null);
+    const [sub, setSub] = useState(!!name);
+    const pressRef = useRef(false);
+    const okRef = useRef(null);
+    const answeredRef = useRef(false);
+    const answer = p => { if (!answeredRef.current) { answeredRef.current = true; onAnswer(p); } };
+
+    (React.useLayoutEffect || useEffect)(() => {
+      const prevFocus = document.activeElement;
+      // Esc closes this dialog only, not the Sourcerer modal under it.
+      const onKey = e => { if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); answer(null); } };
+      window.addEventListener("keydown", onKey, true);
+      return () => {
+        window.removeEventListener("keydown", onKey, true);
+        if (prevFocus && prevFocus.focus && document.contains(prevFocus)) prevFocus.focus();
+      };
+    }, []);
+
+    useEffect(() => {
+      fetchLibraryRoots().then(r => {
+        setRoots(r);
+        setExpanded(new Set(r.filter(x => x.id).map(x => x.id)));
+      }).catch(e => setError("Couldn't load library folders: " + e.message));
+    }, []);
+
+    async function toggle(node) {
+      const next = new Set(expanded);
+      if (next.has(node.id)) { next.delete(node.id); setExpanded(next); return; }
+      next.add(node.id); setExpanded(next);
+      if (!childrenById[node.id]) {
+        try {
+          const f = await fetchFolderById(node.id);
+          setChildrenById(prev => ({ ...prev, [node.id]: sortFolders(f.sub_folders) }));
+        } catch (e) { setError("Couldn't load sub-folders: " + e.message); }
+      }
+    }
+
+    const result = selected ? (sub && name ? joinPath(selected.path, folderSlug(name)) : selected.path) : null;
+    const el = ce("div", {
+      className: "src-confirm-overlay",
+      onMouseDown: e => { pressRef.current = e.target === e.currentTarget; },
+      onClick: e => { const out = pressRef.current && e.target === e.currentTarget; pressRef.current = false; if (out) answer(null); },
+    },
+      ce("div", { className: "src-confirm src-picker", role: "dialog", "aria-modal": "true", "aria-label": title || "Choose a folder" },
+        ce("h3", { className: "src-confirm-title" }, title || "Choose a folder"),
+        current && ce("div", { className: "src-muted src-picker-now" }, "Now: ", ce("code", null, current)),
+        suggested && ce("div", { className: "src-picker-suggest" },
+          ce("button", { type: "button", className: "src-btn src-btn-secondary src-btn-sm src-picker-default", onClick: () => answer(suggested) },
+            "Use the default folder"), " ", ce("code", null, suggested)),
+        error && ce("div", { className: "src-error-bar src-inline-bar" }, error),
+        ce("div", { className: "src-tree src-picker-tree" },
+          roots === null
+            ? ce("div", { className: "src-muted" }, ce(IconSpinner), " Loading library folders…")
+            : roots.length === 0
+              ? ce("div", { className: "src-muted" }, "No library folders are set up in Stash.")
+              : roots.map(r => ce(FolderNode, { key: r.id || r.path, node: r, depth: 0, selectedId: selected && selected.id,
+                  onSelect: setSelected, expanded, onToggle: toggle, childrenById }))),
+        name && ce("label", { className: "src-check" },
+          ce("input", { type: "checkbox", checked: sub, onChange: () => setSub(!sub) }),
+          " In a new sub-folder named ", ce("code", null, folderSlug(name))),
+        ce("div", { className: "src-picker-result" },
+          result ? ce(React.Fragment, null, "Syncs into ", ce("code", null, result))
+                 : ce("span", { className: "src-muted" }, "Pick a folder inside the Stash library.")),
+        ce("div", { className: "src-confirm-actions" },
+          ce("button", { type: "button", className: "src-btn src-btn-secondary src-picker-cancel", onClick: () => answer(null) }, "Cancel"),
+          ce("button", { ref: okRef, type: "button", className: "src-btn src-btn-primary src-picker-ok", disabled: !result,
+            onClick: () => answer(result) }, "Use this folder"))
+      )
+    );
+    return ReactDOM.createPortal ? ReactDOM.createPortal(el, document.body) : el;
+  }
+
+  // ── Pieces ────────────────────────────────────────────────────────────────────
+
+  function SyncBar({ have, total, live }) {
+    const pct = total > 0 ? Math.min(100, (have / total) * 100) : 0;
+    return ce("div", { className: `src-cbar ${total > 0 && have >= total ? "src-cbar-done" : ""} ${live ? "src-cbar-live" : ""}` },
+      ce("i", { style: { width: `${pct.toFixed(1)}%` } }));
+  }
+
+  const RESULT_LABEL = { ok: "done", capped: "stopped at the per-round cap", rate_limited: "rate-limited", error: "error" };
+
+  function CollectionCard({ c, stats, live, busy, onToggle, onFolder, onLimit, onSyncNow, onRecheck, onRemove, globalMax }) {
+    const s = stats || {};
+    const total = live && live.total != null ? live.total : s.total;
+    const have = s.on_disk || 0;
+    const folderStale = s.folder && s.folder !== c.folder;
+    const [limit, setLimit] = useState(c.max_files == null ? "" : String(c.max_files));
+    useEffect(() => { setLimit(c.max_files == null ? "" : String(c.max_files)); }, [c.max_files]);
+    const commitLimit = () => {
+      const v = limit.trim();
+      const next = v === "" ? null : Math.max(0, parseInt(v, 10));
+      if (v !== "" && isNaN(next)) { setLimit(c.max_files == null ? "" : String(c.max_files)); return; }
+      if (next !== c.max_files) onLimit(next);
+    };
+    const syncable = SYNCABLE.includes(c.type);
+    const resting = s.backing_off || (s.backoff_until && s.backoff_until > Date.now() / 1000);
+    const last = s.last_end
+      ? [RESULT_LABEL[s.last_result] || s.last_result || "finished", `${num(s.last_downloaded)} new`, `${num(s.last_skipped)} already had`,
+         s.last_metadata ? `${num(s.last_metadata)} metadata` : null, s.last_failed ? `${num(s.last_failed)} failed` : null, ago(s.last_end)]
+          .filter(Boolean).join(" · ")
+      : "not synced yet";
+
+    return ce("div", { className: `src-ccard ${c.enabled ? "" : "src-ccard-off"}`, "data-id": c.id },
+      ce("div", { className: "src-ccard-head" },
+        ce("div", { className: "src-ccard-title" },
+          ce("a", { href: `https://civitai.com/collections/${c.id}`, target: "_blank", rel: "noreferrer", className: "src-ccard-name" }, c.name),
+          ce("span", { className: "src-pill" }, c.type),
+          live && ce("span", { className: "src-pill src-pill-live" }, "syncing"),
+          !c.enabled && ce("span", { className: "src-pill" }, "off"),
+          resting && ce("span", { className: "src-pill src-pill-warn" }, "resting")),
+        ce("label", { className: "src-switch", title: c.enabled ? "Synced in every round" : "Left out of the rounds" },
+          ce("input", { type: "checkbox", className: "src-ccard-toggle", checked: !!c.enabled, disabled: busy, onChange: () => onToggle(!c.enabled) }),
+          c.enabled ? " On" : " Off")),
+      ce("div", { className: "src-ccard-folder" },
+        ce(IconFolder), " ", ce("code", { title: c.folder }, c.folder),
+        ce("button", { className: "src-btn src-btn-secondary src-btn-sm", disabled: busy, onClick: onFolder }, "Change")),
+      !syncable && ce("div", { className: "src-cwarn" }, `${c.type} collections aren't synced by Sourcerer.`),
+      s.docker_overlap && c.enabled && ce("div", { className: `src-cline src-coverlap ${s.docker_overlap.active ? "src-cbad" : "src-cwarn"}` },
+        "⚠ ", s.docker_overlap.message),
+      total != null
+        ? ce(React.Fragment, null,
+            ce(SyncBar, { have, total }),
+            ce("div", { className: "src-cline" },
+              `${num(Math.min(have, total))} of ${num(total)} on disk · `,
+              have >= total ? "all here" : `${num(total - have)} left`,
+              have > total ? ` (+${num(have - total)} more in the folder than the collection has)` : ""))
+        : ce("div", { className: "src-cline" }, `${num(have)} on disk · collection size not known yet (the next sync counts it)`),
+      folderStale && ce("div", { className: "src-cline src-muted" }, "Counts are for the old folder until the next sync or Refresh."),
+      live && ce(React.Fragment, null,
+        live.total ? ce(SyncBar, { have: live.checked || 0, total: live.total, live: true }) : null,
+        ce("div", { className: "src-cline src-clive" },
+          live.total != null ? `This run: ${num(live.checked)} of ${num(live.total)} checked` : "This run: listing the collection…",
+          ` · ${num(live.new)} new · ${num(live.skipped)} already had`)),
+      ce("div", { className: `src-cline ${s.last_result === "error" ? "src-cbad" : s.last_result === "ok" ? "src-cok" : ""}` }, "Last run: ", last),
+      resting && ce("div", { className: "src-cwarn" },
+        `Rate-limited by Civitai: resting until ${clock(s.backoff_until)} (${ago(s.backoff_until)}). Sync now overrides it.`),
+      s.last_error && !resting && ce("div", { className: "src-cbad src-cline" }, s.last_error),
+      ce("div", { className: "src-ccard-foot" },
+        ce("label", { className: "src-limit", title: "Max new files this collection takes per round. Blank = the global setting." },
+          "Max new files / round ",
+          ce("input", { className: "src-input src-limit-input", type: "number", min: 0, inputMode: "numeric", value: limit, disabled: busy,
+            placeholder: globalMax === "0" ? "no cap" : globalMax,
+            onChange: e => setLimit(e.target.value), onBlur: commitLimit,
+            onKeyDown: e => { if (e.key === "Enter") { e.preventDefault(); commitLimit(); } } })),
+        ce("span", { className: "src-ccard-btns" },
+          ce("button", { className: "src-btn src-btn-secondary src-btn-sm", disabled: busy || !syncable, onClick: onSyncNow,
+            title: "Sync just this collection now, ignoring its rest after a 429" }, "Sync now"),
+          ce("button", { className: "src-btn src-btn-secondary src-btn-sm", disabled: busy, onClick: onRecheck,
+            title: "Forget what was downloaded; files on disk are still skipped, deleted ones come back" }, "Re-check all"),
+          ce("button", { className: "src-btn src-btn-secondary src-btn-sm src-btn-warn", disabled: busy, onClick: onRemove }, "Remove")))
+    );
+  }
+
+  // ── The tab ───────────────────────────────────────────────────────────────────
+
+  function CollectionsTab({ active, setBusyFlag }) {
+    const [cfgLoaded, setCfgLoaded] = useState(false);
+    const [hasKey, setHasKey]       = useState(false);   // only whether a key is saved; the key itself is never kept
+    const [keyInput, setKeyInput]   = useState("");
+    const [cols, setCols]           = useState([]);
+    const [root, setRoot]           = useState("");
+    const [pacing, setPacing]       = useState({});
+    const [savedPacing, setSavedPacing] = useState({});
+    const [showPacing, setShowPacing] = useState(false);
+    const [view, setView]           = useState(null);
+    const [status, setStatus]       = useState(null);
+    const [jobs, setJobs]           = useState(null);
+    const [found, setFound]         = useState(null);    // civitai_collections.json
+    const [link, setLink]           = useState("");
+    const [linkFolder, setLinkFolder] = useState("");
+    const [work, setWork]           = useState({});      // what's in flight: { list: "msg", add: "msg", ... }
+    const [message, setMessage]     = useState("");
+    const [errorMsg, setErrorMsg]   = useState("");
+    const [impSource, setImpSource] = useState("");
+    const [impMap, setImpMap]       = useState("");
+    const [impReport, setImpReport] = useState(null);   // civitai_import.json
+    const [showImport, setShowImport] = useState(false);
+    const aliveRef = useRef(true);
+    const [askConfirm, confirmDialog] = useConfirm();
+    const [pickFolder, pickerDialog] = useFolderPicker();
+
+    const saving = !!work.save;
+    useEffect(() => { setBusyFlag("collections", saving); }, [saving]);
+    const begin = (k, msg) => setWork(w => ({ ...w, [k]: msg || "Working…" }));
+    const end = k => setWork(w => { const n = { ...w }; delete n[k]; return n; });
+
+    function applyConfig(cfg) {
+      setHasKey(!!String(cfg[KEY_SETTING] || "").trim());
+      setCols(rawCollections(cfg).map(normCollection));
+      setRoot(String(cfg.civitai_sync_root || ""));
+      setImpSource(String(cfg[IMPORT_STATE_SETTING] || ""));
+      setImpMap(String(cfg[IMPORT_MAP_SETTING] || ""));
+      const p = {};
+      for (const [k] of PACING) p[k] = cfg[k] === undefined || cfg[k] === null ? "" : String(cfg[k]);
+      for (const [k] of PACING_FLAGS) p[k] = asFlag(cfg[k]);
+      setPacing(p); setSavedPacing(p);
+      setCfgLoaded(true);
+    }
+    async function reloadConfig() {
+      try { applyConfig(await loadPluginConfig()); }
+      catch (e) { setErrorMsg("Couldn't load the plugin settings: " + e.message); }
+    }
+
+    async function poll() {
+      const [v, s, j] = await Promise.all([
+        fetchAssetJSON(SYNC_VIEW_FILE).catch(() => null),
+        fetchAssetJSON(SYNC_STATUS_FILE).catch(() => null),
+        fetchJobs(),
+      ]);
+      if (!aliveRef.current) return { v, j };
+      if (v) setView(v);
+      setStatus(s);
+      setJobs(j);
+      return { v, j };
+    }
+
+    useEffect(() => {
+      aliveRef.current = true;
+      reloadConfig();
+      fetchAssetJSON(SYNC_LIST_FILE).then(f => { if (f && aliveRef.current) setFound(f); }).catch(() => {});
+      fetchAssetJSON(IMPORT_FILE).then(f => { if (f && aliveRef.current) setImpReport(f); }).catch(() => {});
+      poll().then(({ v, j }) => {
+        // An old (or missing) view: refresh it, unless a sync task is busy (it would have to step aside).
+        const syncing = (j || []).some(x => isTaskJob(x, LOOP_TASK) || isTaskJob(x, ONCE_TASK));
+        if (!syncing && (!v || Date.now() / 1000 - (v.updated_at || 0) > 600)) refresh(true);
+      });
+      return () => { aliveRef.current = false; };
+    }, []);
+
+    // Poll while the tab is showing: every 4 s while something runs, else every 10 s.
+    const st = syncState(view, jobs);
+    const liveRun = !!st.live && !!status && status.status === "running";
+    useEffect(() => {
+      if (!active) return undefined;
+      const iv = setInterval(poll, st.live || Object.keys(work).length ? 4000 : 10000);
+      return () => clearInterval(iv);
+    }, [active, !!st.live, Object.keys(work).length]);
+
+    const alive = () => aliveRef.current;
+    async function task(key, msg, name, args) {
+      begin(key, msg); setErrorMsg("");
+      try {
+        return await runSyncTask(name, args, { alive,
+          onWait: syncing => aliveRef.current && begin(key, syncing ? `${msg} (waiting for the sync to step aside)` : `${msg} (queued behind other Stash tasks)`) });
+      } finally {
+        if (aliveRef.current) end(key);
+      }
+    }
+
+    async function refresh(quiet) {
+      try {
+        await task("refresh", "Refreshing counts…", "Civitai sync status", {});
+        await poll();
+      } catch (e) { if (!quiet && aliveRef.current) setErrorMsg(e.message); }
+    }
+
+    // ── API key
+    async function saveKey() {
+      const k = keyInput.trim();
+      if (!k) return;
+      if (/\s/.test(k) || k.length < 16) { setErrorMsg("That doesn't look like a Civitai API key (one long word, no spaces)."); return; }
+      begin("save"); setErrorMsg(""); setMessage("");
+      try {
+        await savePluginSettings({ [KEY_SETTING]: k });
+        setKeyInput(""); setHasKey(true);
+        setMessage("API key saved. It is kept in Stash's plugin settings and isn't shown here again.");
+      } catch (e) { setErrorMsg("Couldn't save the key: " + e.message); }
+      finally { end("save"); }
+    }
+    async function clearKey() {
+      if (!await askConfirm("Remove the saved Civitai API key?\nThe sync stops working until you paste a key again.",
+        { title: "Clear the API key?", okLabel: "Clear key", danger: true })) return;
+      begin("save"); setErrorMsg(""); setMessage("");
+      try { await savePluginSettings({ [KEY_SETTING]: undefined }); setHasKey(false); setMessage("API key cleared."); }
+      catch (e) { setErrorMsg("Couldn't clear the key: " + e.message); }
+      finally { end("save"); }
+    }
+
+    // ── Collections setting edits (read fresh, change one entry, write back)
+    async function editCollections(fn, okMsg) {
+      begin("save"); setErrorMsg(""); setMessage("");
+      try {
+        const cfg = await loadPluginConfig();
+        const list = rawCollections(cfg);
+        const next = fn(list) || list;
+        await savePluginSettings({ [COLLECTIONS_SETTING]: JSON.stringify(next) });
+        setCols(next.map(normCollection));
+        if (okMsg) setMessage(okMsg);
+      } catch (e) { setErrorMsg("Couldn't save the collections: " + e.message); }
+      finally { end("save"); }
+    }
+    const patchOne = (id, patch, msg) => editCollections(list => list.map(c => String(c.id) === id ? { ...c, ...patch } : c), msg);
+
+    async function changeFolder(c) {
+      const path = await pickFolder({ title: `Folder for ${c.name}`, name: c.name, current: c.folder });
+      if (!path || path === c.folder) return;
+      if (!await askConfirm(`Sync ${c.name} into\n${path}?\nIt fills the new folder from scratch (files already there are kept and skipped). ` +
+        "The old folder keeps its files.", { title: "Change folder?", okLabel: "Change folder" })) return;
+      await patchOne(c.id, { folder: path }, `${c.name} now syncs into ${path}.`);
+    }
+    async function removeCollection(c) {
+      if (!await askConfirm(`Stop syncing ${c.name}?\nIts files in ${c.folder} stay where they are.`,
+        { title: "Remove collection?", okLabel: "Remove", danger: true })) return;
+      await editCollections(list => list.filter(x => String(x.id) !== c.id), `${c.name} removed; its files stay.`);
+    }
+    async function recheck(c) {
+      if (!await askConfirm(`Forget what was downloaded for ${c.name}?\nThe next sync looks at every item again. ` +
+        "Files still in the folder are skipped; files you deleted are downloaded again.",
+        { title: "Re-check all?", okLabel: "Re-check" })) return;
+      try { const s = await task("recheck:" + c.id, `Re-check ${c.name}…`, "Re-check Civitai collection", { collection: c.id });
+        if (s) setMessage(s.message); }
+      catch (e) { if (aliveRef.current) setErrorMsg(e.message); }
+    }
+
+    // ── Running
+    async function fire(name, args, msg) {
+      setErrorMsg(""); setMessage("");
+      try {
+        await runPluginTask(name, { ...(args || {}), run_id: newRunId() });
+        setMessage(msg);
+        setTimeout(() => aliveRef.current && poll(), 1200);
+      } catch (e) { setErrorMsg(`Couldn't start "${name}": ${e.message}`); }
+    }
+    const needKey = () => { if (!hasKey) { setErrorMsg("Paste your Civitai API key first."); return true; } return false; };
+    const syncNow = () => !needKey() && fire(ONCE_TASK, {}, "Sync started: one round over every collection that's on. Progress shows here.");
+    const syncOne = c => !needKey() && fire(ONCE_TASK, { collection: c.id }, `Syncing ${c.name} now.`);
+    async function resume() {
+      if (needKey()) return;
+      await fire(LOOP_TASK, {}, "Scheduled sync started. It runs a round now (or when due) and every few hours after, stepping aside for other Stash tasks.");
+    }
+    async function pause() {
+      if (!await askConfirm("Pause the scheduled sync?\nThe round in progress stops at its next step. Downloaded files stay, " +
+        "and a half-done download resumes later.", { title: "Pause the sync?", okLabel: "Pause" })) return;
+      try { await task("pause", "Pausing…", "Stop Civitai sync", {}); await poll(); setMessage("Scheduled sync paused."); }
+      catch (e) { if (aliveRef.current) setErrorMsg(e.message); }
+    }
+
+    // ── Adding
+    async function loadMine() {
+      if (needKey()) return;
+      try {
+        const s = await task("list", "Asking Civitai for your collections…", "List my Civitai collections", {});
+        const f = await fetchAssetJSON(SYNC_LIST_FILE);
+        if (f && aliveRef.current) setFound(f);
+        if (s && aliveRef.current) setMessage(s.message);
+      } catch (e) { if (aliveRef.current) setErrorMsg(e.message + " · You can still add a collection by its link below."); }
+    }
+    async function addFound(c) {
+      const folder = await pickFolder({ title: `Folder for ${c.name}`, name: c.name,
+        suggested: root ? joinPath(root, folderSlug(c.name)) : undefined });
+      if (!folder) return;
+      await editCollections(list => list.some(x => String(x.id) === c.id) ? list :
+        [...list, { id: c.id, name: c.name, type: c.type, folder, enabled: true, added: Math.floor(Date.now() / 1000) }],
+        `${c.name} added: syncs into ${folder} from the next round. Press Sync now to start it straight away.`);
+    }
+    async function addLink() {
+      if (needKey()) return;
+      if (!/^\s*(\d+|.*civitai\.(com|red|green)\/collections\/\d+.*)\s*$/.test(link)) {
+        setErrorMsg("Paste a collection link like https://civitai.com/collections/123456, or its number."); return;
+      }
+      if (!linkFolder && !root) { setErrorMsg("Choose a folder for it first (or set a default folder in Pacing and settings)."); return; }
+      try {
+        const s = await task("add", "Looking the collection up on Civitai…", "Add Civitai collection",
+          { collection: link.trim(), ...(linkFolder ? { folder: linkFolder } : {}) });
+        if (!aliveRef.current) return;
+        setLink(""); setLinkFolder("");
+        await reloadConfig();
+        setMessage((s && s.message ? s.message[0].toUpperCase() + s.message.slice(1) + "." : "Added.") + " It syncs from the next round.");
+      } catch (e) { if (aliveRef.current) setErrorMsg(e.message); }
+    }
+
+    // ── Taking over from the Docker service (Civitai Collection Sync)
+    async function runImport(dry) {
+      if (!impSource.trim()) { setErrorMsg("Enter the Docker service's state folder as Stash sees it (it holds state.json and archives/)."); return; }
+      if (!dry && !await askConfirm("Take over these collections from Civitai Collection Sync?\n" +
+        "Its archives are copied and files already on disk are skipped, so nothing is downloaded again. " +
+        "Turn the collections off in the Docker service (or stop its container) before Sourcerer syncs them.",
+        { title: "Import from the Docker service?", okLabel: "Import" })) return;
+      setMessage("");
+      try {
+        const s = await task("import", dry ? "Reading the Docker service's state…" : "Importing from the Docker service…", IMPORT_TASK,
+          { source: impSource.trim(), map: impMap.trim(), dry_run: dry ? "true" : "false" });
+        const f = await fetchAssetJSON(IMPORT_FILE).catch(() => null);
+        if (!aliveRef.current) return;
+        if (f) setImpReport(f);
+        if (!dry) { await reloadConfig(); await poll(); }
+        if (s) setMessage(s.message[0].toUpperCase() + s.message.slice(1) + ".");
+      } catch (e) { if (aliveRef.current) setErrorMsg(e.message); }
+    }
+
+    // ── Pacing
+    const pacingDirty = JSON.stringify(pacing) !== JSON.stringify(savedPacing);
+    const pacingErrors = PACING.filter(([k, , kind]) => {
+      const v = String(pacing[k] || "").trim();
+      if (!v) return false;
+      if (kind === "range") return !validRange(v);
+      if (kind === "rate") return !validRate(v);
+      return isNaN(Number(v)) || Number(v) < 0;
+    }).map(([k]) => k);
+    async function savePacing() {
+      if (pacingErrors.length) return;
+      const patch = {};
+      for (const [k, , kind] of PACING) {
+        const v = String(pacing[k] || "").trim();
+        patch[k] = v === "" ? undefined : kind === "number" ? Number(v) : v;
+      }
+      for (const [k] of PACING_FLAGS) patch[k] = !!pacing[k];
+      begin("save"); setErrorMsg(""); setMessage("");
+      try {
+        await savePluginSettings(patch);
+        setSavedPacing(pacing);
+        setMessage("Settings saved. A running sync picks them up when it next steps aside or hands over (within 40 minutes).");
+      } catch (e) { setErrorMsg("Couldn't save the settings: " + e.message); }
+      finally { end("save"); }
+    }
+    async function pickRoot() {
+      const path = await pickFolder({ title: "Default folder for new collections", current: root || undefined });
+      if (!path) return;
+      begin("save");
+      try { await savePluginSettings({ civitai_sync_root: path }); setRoot(path); setMessage(`New collections go into ${path}/<collection name> by default.`); }
+      catch (e) { setErrorMsg("Couldn't save the default folder: " + e.message); }
+      finally { end("save"); }
+    }
+
+    // ── Render
+    const statsById = {};
+    for (const v of (view && view.collections) || []) statsById[v.id] = v;
+    const cur = liveRun && status.current ? status.current : null;
+    const configured = new Set(cols.map(c => c.id));
+    const globalMax = String(pacing.civitai_sync_max_files || "300");
+    const busy = saving;
+    const loopOn = ["running", "queued", "handover", "stalled"].includes(st.kind) || (st.kind === "once" && view && view.loop && view.loop.wanted);
+    const roundPct = liveRun ? status.progress || 0 : 0;
+    const workMsgs = Object.entries(work).filter(([k]) => k !== "save").map(([, m]) => m);
+
+    return ce("div", { className: "src-tab src-cs" },
+      confirmDialog, pickerDialog,
+      ce("div", { className: "src-cs-scroll" },
+        errorMsg && ce("div", { className: "src-error-bar src-inline-bar" }, errorMsg),
+        message && ce("div", { className: "src-success-bar src-inline-bar" }, message),
+
+        // Status and global controls
+        ce("div", { className: `src-card src-cs-status src-state-${st.kind}` },
+          ce("div", { className: "src-cs-state" },
+            ce("span", { className: "src-dot" }),
+            ce("div", { className: "src-cs-state-text" },
+              ce("strong", { className: "src-cs-state-label" }, st.label),
+              st.detail && ce("div", { className: "src-muted" }, st.detail),
+              view && view.next_round_at > 0 && loopOn && !liveRun &&
+                ce("div", { className: "src-muted" }, `Next round ${clock(view.next_round_at)} (${ago(view.next_round_at)}).`))),
+          liveRun && ce("div", { className: "src-cs-live" },
+            (status.current || roundPct < 100) && ce(SyncBar, { have: roundPct, total: 100, live: true }),
+            ce("div", { className: "src-cline src-clive" }, status.message || "Syncing…", status.updated_at ? ` · ${ago(status.updated_at)}` : "")),
+          ce("div", { className: "src-cs-actions" },
+            ce("button", { className: "src-btn src-btn-primary", disabled: busy || st.kind === "once", onClick: syncNow,
+              title: "Run one round over every collection that's on, now" }, ce(IconScan), " Sync now"),
+            loopOn
+              ? ce("button", { className: "src-btn src-btn-secondary", disabled: busy || !!work.pause, onClick: pause,
+                  title: "Stop the scheduled sync (and the round in progress) until you resume it" }, work.pause ? ce(IconSpinner) : null, " Pause scheduled sync")
+              : ce("button", { className: "src-btn src-btn-secondary src-btn-on", disabled: busy, onClick: resume,
+                  title: `Starts the "${LOOP_TASK}" task` }, " Resume scheduled sync"),
+            ce("button", { className: "src-btn src-btn-secondary", disabled: busy || !!work.refresh, onClick: () => refresh(false),
+              title: "Recount files on disk and re-read the sync state" }, work.refresh ? ce(IconSpinner) : null, " Refresh")),
+          workMsgs.length > 0 && ce("div", { className: "src-progress-msg src-cs-work" }, ce(IconSpinner), " ", workMsgs.join(" · "))
+        ),
+
+        // API key
+        ce("div", { className: "src-card src-cs-key" },
+          ce("div", { className: "src-card-head" },
+            ce("span", { className: "src-label" }, "Civitai API key"),
+            cfgLoaded && ce("span", { className: `src-pill ${hasKey ? "src-pill-ok" : "src-pill-warn"} src-key-state` }, hasKey ? "A key is saved" : "No key saved")),
+          ce("div", { className: "src-cs-row" },
+            ce("input", { className: "src-input src-key-input", type: "password", autoComplete: "off", spellCheck: false,
+              placeholder: hasKey ? "Paste a new key to replace the saved one" : "Paste your key here",
+              value: keyInput, disabled: busy, onChange: e => setKeyInput(e.target.value),
+              onKeyDown: e => { if (e.key === "Enter") { e.preventDefault(); saveKey(); } } }),
+            ce("button", { className: "src-btn src-btn-primary src-key-save", disabled: busy || !keyInput.trim(), onClick: saveKey }, "Save key"),
+            hasKey && ce("button", { className: "src-btn src-btn-secondary src-key-clear", disabled: busy, onClick: clearKey }, "Clear")),
+          ce("div", { className: "src-opt-hint" },
+            "civitai.com → your avatar → Account settings → API Keys. Saved as this plugin's setting: anyone who can open this Stash's settings can read it.")
+        ),
+
+        // Collections
+        ce("div", { className: "src-cs-section" },
+          ce("span", { className: "src-label" }, `Synced collections (${cols.length})`)),
+        cfgLoaded && cols.length === 0 && ce("div", { className: "src-muted src-cs-none" }, "None yet. Load yours from Civitai or paste a link below."),
+        cols.map(c => ce(CollectionCard, {
+          key: c.id, c, stats: statsById[c.id], busy, globalMax,
+          live: cur && String(cur.collection) === c.id ? cur : null,
+          onToggle: on => patchOne(c.id, { enabled: on }, `${c.name} is ${on ? "on" : "off"}.`),
+          onFolder: () => changeFolder(c),
+          onLimit: n => patchOne(c.id, { max_files: n === null ? undefined : n },
+            n === null ? `${c.name} uses the global limit.` : `${c.name}: at most ${n || "unlimited"} new files a round.`),
+          onSyncNow: () => syncOne(c), onRecheck: () => recheck(c), onRemove: () => removeCollection(c),
+        })),
+
+        // Add
+        ce("div", { className: "src-cs-section" }, ce("span", { className: "src-label" }, "Add collections")),
+        ce("div", { className: "src-card" },
+          ce("div", { className: "src-cs-row" },
+            ce("button", { className: "src-btn src-btn-primary src-load-mine", disabled: busy || !!work.list, onClick: loadMine },
+              work.list ? ce(IconSpinner) : null, " Load my collections from Civitai"),
+            found && ce("span", { className: "src-muted" }, `${plural((found.collections || []).length, "collection")} · listed ${ago(found.fetched_at)}`)),
+          found && ce("div", { className: "src-found" },
+            (found.collections || []).map(f => ce("div", { key: f.id, className: "src-found-row" },
+              ce("div", { className: "src-found-main" },
+                ce("a", { href: `https://civitai.com/collections/${f.id}`, target: "_blank", rel: "noreferrer", className: "src-ccard-name" }, f.name),
+                ce("span", { className: "src-muted" }, ` ${f.type}${f.read ? " · " + String(f.read).toLowerCase() : ""}`),
+                !f.syncable && ce("div", { className: "src-muted" }, f.reason || `${f.type} collections can't be synced here.`)),
+              configured.has(f.id)
+                ? ce("span", { className: "src-pill src-pill-ok" }, "syncing")
+                : f.syncable && ce("button", { className: "src-btn src-btn-secondary src-btn-sm src-found-add", disabled: busy,
+                    onClick: () => addFound(f) }, ce(IconPlus), " Add"))))),
+        ce("div", { className: "src-card" },
+          ce("div", { className: "src-opt-label" }, "Or paste a collection link"),
+          ce("div", { className: "src-cs-row" },
+            ce("input", { className: "src-input src-link-input", type: "url", inputMode: "url", value: link, disabled: busy,
+              placeholder: "https://civitai.com/collections/123456", onChange: e => setLink(e.target.value) })),
+          ce("div", { className: "src-cs-row" },
+            ce("button", { className: "src-btn src-btn-secondary src-link-folder", disabled: busy,
+              onClick: async () => { const p = await pickFolder({ title: "Folder for the new collection" }); if (p) setLinkFolder(p); } },
+              ce(IconFolder), linkFolder ? " Change folder" : " Choose folder"),
+            ce("span", { className: "src-muted src-link-dest" },
+              linkFolder ? ce("code", null, linkFolder) : root ? `default: ${root}/<collection name>` : "no folder chosen"),
+            ce("button", { className: "src-btn src-btn-primary src-link-add", disabled: busy || !!work.add || !link.trim(), onClick: addLink },
+              work.add ? ce(IconSpinner) : ce(IconPlus), " Add"))),
+
+        // Moving over from the Docker service
+        ce("button", { className: `src-btn src-btn-secondary src-import-toggle ${showImport ? "src-btn-on" : ""}`, onClick: () => setShowImport(!showImport) },
+          ce(IconFolder), " Move over from Civitai Collection Sync (Docker)"),
+        showImport && ce("div", { className: "src-card src-import" },
+          ce("div", { className: "src-opt-hint" },
+            "Takes over the Docker service's Image and Post collections with their folders. Its download archives are copied and files " +
+            "already on disk are recognised by the Civitai id in their name, so nothing is downloaded again. Model collections (poses, " +
+            "workflows) stay with the Docker service. Preview first; it reads the Docker files and changes nothing."),
+          ce("label", { className: "src-opt" },
+            ce("span", { className: "src-opt-label" }, "Docker service's state folder, as Stash sees it"),
+            ce("input", { className: "src-input src-import-source", type: "text", spellCheck: false, value: impSource, disabled: busy,
+              placeholder: "/civitai-collection-sync/state", onChange: e => setImpSource(e.target.value) }),
+            ce("span", { className: "src-opt-hint" }, "The folder with state.json and archives/ (its /state volume). Mount it into Stash, read-only is fine.")),
+          ce("label", { className: "src-opt" },
+            ce("span", { className: "src-opt-label" }, "Path mapping: Docker path = Stash path"),
+            ce("input", { className: "src-input src-import-map", type: "text", spellCheck: false, value: impMap, disabled: busy,
+              placeholder: "/media=/data/civitai", onChange: e => setImpMap(e.target.value) }),
+            ce("span", { className: "src-opt-hint" }, "Where Stash sees the Docker service's /media volume. Several: separate with ;. Empty = the same paths.")),
+          ce("div", { className: "src-cs-row" },
+            ce("button", { className: "src-btn src-btn-secondary src-import-preview", disabled: busy || !!work.import, onClick: () => runImport(true) },
+              work.import ? ce(IconSpinner) : null, " Preview"),
+            ce("button", { className: "src-btn src-btn-primary src-import-run", disabled: busy || !!work.import, onClick: () => runImport(false) },
+              " Import")),
+          view && view.docker && view.docker.error && ce("div", { className: "src-cwarn src-import-docker-error" },
+            "Can't check for the Docker service syncing the same folders: ", view.docker.error),
+          impReport && ce("div", { className: "src-import-report" },
+            ce("div", { className: "src-muted" }, `${impReport.dry_run ? "Preview" : "Imported"} ${ago(impReport.at)} from `, ce("code", null, impReport.source)),
+            (impReport.collections || []).map(r => ce("div", { key: r.id, className: `src-import-row src-import-${r.action}` },
+              ce("div", { className: "src-found-main" },
+                ce("strong", null, r.name), ce("span", { className: "src-muted" }, ` ${r.type}${r.enabled ? "" : " · off"}`),
+                ce("div", { className: "src-muted" }, ce("code", null, r.docker_folder), " → ", r.folder ? ce("code", null, r.folder) : "not mapped"),
+                ["added", "merged"].includes(r.action) && ce("div", { className: "src-muted" },
+                  `${num(r.archive)} in its download archive · ${num(r.on_disk)} files recognised on disk`),
+                r.note && ce("div", { className: r.action === "error" ? "src-cbad" : "src-muted" }, r.note),
+                ["added", "merged"].includes(r.action) && r.enabled && r.active &&
+                  ce("div", { className: "src-cwarn" }, "Still syncing in the Docker service: turn it off there before Sourcerer syncs it.")),
+              ce("span", { className: `src-pill ${r.action === "error" ? "src-pill-warn" : ["added", "merged"].includes(r.action) ? "src-pill-ok" : ""}` },
+                { added: impReport.dry_run ? "will be added" : "added", merged: impReport.dry_run ? "will merge" : "merged",
+                  kept: "stays in Docker", skipped: "left as is", error: "problem" }[r.action] || r.action))))),
+
+        // Pacing and settings
+        ce("button", { className: `src-btn src-btn-secondary src-pacing-toggle ${showPacing ? "src-btn-on" : ""}`, onClick: () => setShowPacing(!showPacing) },
+          ce(IconGear), " Pacing and settings", pacingDirty ? " •" : ""),
+        showPacing && ce("div", { className: "src-card src-pacing" },
+          ce("div", { className: "src-opt-grid" },
+            PACING.map(([k, label, kind, def, hint]) => ce("label", { key: k, className: "src-opt" },
+              ce("span", { className: "src-opt-label" }, label),
+              ce("input", { className: `src-input ${pacingErrors.includes(k) ? "src-input-bad" : ""}`, "data-key": k,
+                type: kind === "number" ? "number" : "text", min: kind === "number" ? 0 : undefined, step: "any",
+                inputMode: kind === "number" ? "decimal" : undefined,
+                value: pacing[k] || "", placeholder: def, disabled: busy, onChange: e => setPacing({ ...pacing, [k]: e.target.value }) }),
+              hint && ce("span", { className: "src-opt-hint" }, hint)))),
+          ce("div", { className: "src-check-row" },
+            PACING_FLAGS.map(([k, label]) => ce("label", { key: k, className: "src-check" },
+              ce("input", { type: "checkbox", checked: !!pacing[k], disabled: busy, onChange: () => setPacing({ ...pacing, [k]: !pacing[k] }) }), " ", label))),
+          ce("div", { className: "src-cs-row src-root-row" },
+            ce("span", { className: "src-opt-label" }, "Default folder for new collections"),
+            ce("code", null, root || "none"),
+            ce("button", { className: "src-btn src-btn-secondary src-btn-sm", disabled: busy, onClick: pickRoot }, "Choose")),
+          ce("div", { className: "src-options-foot" },
+            ce("span", { className: pacingErrors.length ? "src-cbad" : "src-muted" },
+              pacingErrors.length ? "Fix the fields marked red." : "Blank = the default shown. Saved as the plugin's settings."),
+            ce("button", { className: "src-btn src-btn-primary src-btn-sm src-pacing-save", disabled: busy || !pacingDirty || pacingErrors.length > 0,
+              onClick: savePacing }, "Save settings")))
+      )
+    );
+  }
+
   // ══ Modal shell ═══════════════════════════════════════════════════════════════
 
   const TABS = [
     ["civitai", "Civitai Info", "Fill scenes from Civitai Collection Sync's sidecars. Preview first; nothing is written until you apply."],
     ["folders", "Folder Tags", "Tag every scene, image and gallery in a library folder and its sub-folders, and keep tagging new files there."],
+    ["collections", "Collections", "Download your Civitai collections into library folders, slowly and over time, inside Stash."],
   ];
 
   function SourcererModal({ onClose }) {
@@ -911,11 +1701,13 @@
           ),
           ce("button", { className: "src-close-btn", onClick: onClose, disabled: busy, title: busy ? "Busy…" : "Close (Esc)" }, ce(IconX))
         ),
-        // Both tabs stay mounted once opened, so switching keeps a preview or a picked folder.
+        // Every tab stays mounted once opened, so switching keeps a preview or a picked folder.
         ce("div", { className: "src-modal-body", style: view === "civitai" ? undefined : { display: "none" } },
           mounted.civitai && ce(CivitaiTab, { busyRef, setBusyFlag })),
         ce("div", { className: "src-modal-body", style: view === "folders" ? undefined : { display: "none" } },
-          mounted.folders && ce(FolderTagsTab, { setBusyFlag }))
+          mounted.folders && ce(FolderTagsTab, { setBusyFlag })),
+        ce("div", { className: "src-modal-body", style: view === "collections" ? undefined : { display: "none" } },
+          mounted.collections && ce(CollectionsTab, { active: view === "collections", setBusyFlag }))
       )
     );
   }
@@ -959,7 +1751,7 @@
     const btn = document.createElement("button");
     btn.id = "src-nav-btn";
     btn.type = "button";
-    btn.title = "Sourcerer: Civitai Info / Folder Tags";
+    btn.title = "Sourcerer: Civitai Info / Folder Tags / Collections";
     btn.setAttribute("aria-label", btn.title);
     btn.innerHTML = WAND_SVG;
     btn.addEventListener("click", openModal);
@@ -968,7 +1760,8 @@
   }
 
   // Exposed for tests and for other plugins that want to open it.
-  window.MRStashSourcerer = { open: openModal, close: closeModal, injectNavButton, mergeRules, optionsFromConfig };
+  window.MRStashSourcerer = { open: openModal, close: closeModal, injectNavButton, mergeRules, optionsFromConfig,
+    syncState, validRange, validRate, folderSlug, rawCollections };
 
   setTimeout(injectNavButton, 800);
   if (PluginApi && PluginApi.Event && PluginApi.Event.addEventListener) {

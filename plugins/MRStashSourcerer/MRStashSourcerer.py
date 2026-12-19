@@ -3,8 +3,12 @@
 
 Two features, both driven from the plugin's modal (the wand button in Stash's navbar):
 
+Civitai collection sync (civitai_sync.py)
+    Downloads Civitai collections into library folders over time, with the same pacing, backoff,
+    archives and sidecars as Civitai Collection Sync, then asks Stash to scan the new files.
+
 Civitai info
-    Civitai Collection Sync writes a `.json` sidecar next to every file it downloads
+    Civitai Collection Sync (or the sync above) writes a `.json` sidecar next to every file it downloads
     (`48213380.mp4` -> `48213380.json`). For each scene whose file has one, this fills in
 
         title       the post title (or the uploaded filename when there is none)
@@ -30,6 +34,16 @@ Plugin modes (`args.mode`):
     civitai_preview         dry run over the library -> assets/civitai_report.json
     civitai_apply           apply to `args.scene_ids` ("all" or comma-separated ids)
     folder_rules_apply      re-apply every folder tag rule to what's already in its folder
+    collections_list        the Civitai account's collections -> assets/civitai_collections.json
+    collections_add         set up `collection` (id or link) to sync into `folder`
+    collections_remove      stop syncing `collection` (its files stay)
+    collections_recheck     forget what `collection` downloaded, so the next run re-checks it
+    collections_status      refresh assets/civitai_sync.json (sizes, files on disk, backoff)
+    collections_sync        the sync loop: a round every few hours, stepping aside for other jobs
+    collections_sync_once   finish or start one round (`collection`: just that one, now)
+    collections_stop        stop the loop
+    collections_import      take over Civitai Collection Sync's (Docker) collections and archives:
+                            `source` (its state folder), `map` (/media=/stash/path), `dry_run`
     (hookContext)           Scene/Image/Gallery.Create.Post: folder rules, plus Civitai info
                             for new scenes unless civitai_disable_hook is on
 
@@ -46,6 +60,9 @@ import time
 import urllib.error
 import urllib.request
 from html.parser import HTMLParser
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import civitai_sync  # noqa: E402
 
 PLUGIN_ID = "MRStashSourcerer"
 SCHEMA_PREFIX = "civitai-collection-sync/"
@@ -862,6 +879,82 @@ def folder_rules_apply(stash, settings, log):
     return "; ".join(lines)
 
 
+SYNC_MODES = ("collections_list", "collections_add", "collections_remove", "collections_recheck",
+              "collections_status", "collections_sync", "collections_sync_once", "collections_stop",
+              "collections_import")
+
+
+def sync_state_dir(settings):
+    return str(settings.get("civitai_sync_state_dir") or "").strip() or ASSETS_DIR
+
+
+def scenes_by_path(stash, path):
+    q = """query($sf: SceneFilterType) { findScenes(filter: {per_page: 5}, scene_filter: $sf) {
+      scenes { id files { path } } } }"""
+    data = stash.gql(q, {"sf": {"path": {"value": path, "modifier": "EQUALS"}}})
+    return [s["id"] for s in (data.get("findScenes") or {}).get("scenes") or []
+            if any(f.get("path") == path for f in s.get("files") or [])]
+
+
+def fill_info_for_paths(stash, settings, paths, log):
+    """Files that got their sidecar after Stash already had their scene: fill the scene now
+    (the Create.Post hook only sees new scenes)."""
+    if _bool(settings.get("civitai_disable_hook")):
+        return 0
+    applier = Applier(stash, options_from_settings(settings), log)
+    n = 0
+    for path in paths:
+        for sid in scenes_by_path(stash, path):
+            entry, _ = run_one(applier, sid, PathMap())
+            n += bool(entry)
+    return n
+
+
+def collections_task(stash, settings, mode, args, log):
+    """The Civitai collection sync modes (civitai_sync.py)."""
+    state_dir = sync_state_dir(settings)
+    cs = civitai_sync
+    if mode == "collections_sync" or mode == "collections_sync_once":
+        syncer = cs.Syncer(stash, settings, state_dir, ASSETS_DIR, log, PLUGIN_ID, RUN_ID, args,
+                           on_info=lambda paths: fill_info_for_paths(stash, settings, paths, log))
+        return syncer.run(mode)
+    if mode == "collections_list":
+        msg = cs.task_list(stash, settings, ASSETS_DIR)
+    elif mode == "collections_add":
+        msg = cs.task_add(stash, settings, PLUGIN_ID, args)
+        settings = stash.plugin_settings()
+    elif mode == "collections_remove":
+        msg = cs.task_remove(stash, settings, PLUGIN_ID, args)
+        settings = stash.plugin_settings()
+    elif mode == "collections_recheck":
+        msg = cs.task_recheck(settings, state_dir, args)
+    elif mode == "collections_stop":
+        msg = cs.task_stop(state_dir)
+    elif mode == "collections_import":
+        msg = cs.task_import(stash, settings, PLUGIN_ID, state_dir, args, ASSETS_DIR)
+        settings = stash.plugin_settings()
+    else:
+        msg = "status refreshed"
+    view = cs.write_view(cs.Store(state_dir), cs.SyncSettings(settings), ASSETS_DIR, time.time())
+    if mode == "collections_status":
+        msg = f"{len(view['collections'])} collection{'s' * (len(view['collections']) != 1)} set up"
+    sync_status("done", msg, 100, settings)
+    log.info(civitai_sync.redact(msg, _sync_key(settings)))
+    return msg
+
+
+def _sync_key(settings):
+    return str((settings or {}).get(civitai_sync.KEY_SETTING) or "").strip()
+
+
+def sync_status(status, message, progress, settings):
+    key = _sync_key(settings)
+    data = {"status": status, "message": civitai_sync.redact(message, key), "progress": int(progress),
+            "updated_at": int(time.time()), "run_id": RUN_ID}
+    os.makedirs(ASSETS_DIR, exist_ok=True)
+    civitai_sync.write_json_atomic(os.path.join(ASSETS_DIR, civitai_sync.STATUS_FILE), data, indent=None)
+
+
 def plugin_main(raw):
     log = Log(plugin=True)
     global ASSETS_DIR, RUN_ID
@@ -871,6 +964,7 @@ def plugin_main(raw):
     args = raw.get("args") or {}
     RUN_ID = str(args.get("run_id") or "")
     mode = args.get("mode", "")
+    settings = {}
     try:
         stash = stash_from_connection(conn)
         settings = stash.plugin_settings()
@@ -886,6 +980,11 @@ def plugin_main(raw):
                 entry, _ = run_one(applier, str(hook.get("id")), PathMap())
                 if entry:
                     out.append("civitai info")
+            try:
+                if civitai_sync.maybe_resume(stash, sync_state_dir(settings), PLUGIN_ID):
+                    out.append("restarted the Civitai sync")
+            except Exception as exc:          # never let this break a scan
+                log.debug(f"sync resume check: {exc.__class__.__name__}")
             return {"output": ", ".join(out) or "nothing to do"}
         if mode == "civitai_preview":
             return {"output": civitai_preview(stash, settings, log)}
@@ -893,15 +992,24 @@ def plugin_main(raw):
             return {"output": civitai_apply(stash, settings, args.get("scene_ids"), log)}
         if mode == "folder_rules_apply":
             return {"output": folder_rules_apply(stash, settings, log)}
+        if mode in SYNC_MODES:
+            return {"output": civitai_sync.redact(collections_task(stash, settings, mode, args, log),
+                                                  _sync_key(settings))}
         raise ValueError(f"unknown mode {mode!r}")
     except Exception as exc:          # Stash shows "error" in the task list
-        log.error(f"{exc.__class__.__name__}: {exc}")
+        msg = civitai_sync.redact(str(exc), _sync_key(settings))
+        log.error(f"{exc.__class__.__name__}: {msg}")
         if mode in ("civitai_preview", "civitai_apply"):
             try:
-                write_status("error", str(exc), 100)
+                write_status("error", msg, 100)
             except OSError:
                 pass
-        return {"error": str(exc)}
+        if mode in SYNC_MODES:
+            try:
+                sync_status("error", msg, 100, settings)
+            except OSError:
+                pass
+        return {"error": msg}
 
 
 # ---------------------------------------------------------------- command line (Civitai info)

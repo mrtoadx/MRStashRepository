@@ -385,10 +385,114 @@
 .src-btn-danger { background: #e57373; color: #0d1117; }
 .src-btn-danger:hover:not(:disabled) { background: #ef9a9a; }
 
+/* ── Collections tab (Civitai collection sync) ───────────────────────────── */
+.src-cs-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 24px 24px; -webkit-overflow-scrolling: touch; }
+.src-inline-bar { margin: 0 0 10px; }
+.src-card {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.02);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin: 0 0 10px;
+}
+.src-card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
+.src-card-head .src-label { margin-top: 0; }
+.src-cs-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+.src-cs-row .src-input { flex: 1 1 220px; min-width: 0; }
+.src-cs-section { margin: 16px 0 8px; }
+.src-cs-none { margin: 0 0 10px; }
+
+.src-cs-state { display: flex; align-items: flex-start; gap: 10px; }
+.src-cs-state-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.src-cs-state-label { color: #e8e8e8; font-size: 14px; }
+.src-dot { width: 10px; height: 10px; border-radius: 50%; background: #666; flex-shrink: 0; margin-top: 4px; }
+.src-state-running .src-dot, .src-state-once .src-dot { background: #66bb6a; box-shadow: 0 0 0 3px rgba(102, 187, 106, 0.2); }
+.src-state-queued .src-dot, .src-state-handover .src-dot { background: #4fc3f7; }
+.src-state-stalled .src-dot { background: #ffb74d; }
+.src-state-stalled { border-color: rgba(255, 183, 77, 0.4); }
+.src-state-stopped .src-dot { background: #777; }
+.src-cs-live { margin-top: 8px; }
+.src-cs-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.src-cs-work { margin-top: 8px; white-space: normal; }
+
+/* Progress bars (as in Civitai Collection Sync's web UI) */
+.src-cbar { height: 8px; border-radius: 99px; background: rgba(0, 0, 0, 0.35); border: 1px solid rgba(255, 255, 255, 0.08); overflow: hidden; margin: 8px 0 3px; }
+.src-cbar > i { display: block; height: 100%; background: #4fc3f7; transition: width 0.4s; }
+.src-cbar-done > i { background: #66bb6a; }
+.src-cbar-live { height: 4px; }
+.src-cline { font-size: 12px; color: #999; margin: 2px 0; overflow-wrap: anywhere; }
+.src-clive { color: #4fc3f7; }
+.src-cok { color: #81c784; }
+.src-cbad { color: #ef9a9a; font-size: 12px; }
+.src-cwarn { color: #ffb74d; font-size: 12px; margin: 2px 0; }
+
+.src-pill { display: inline-block; padding: 0 8px; border-radius: 99px; border: 1px solid rgba(255, 255, 255, 0.14); font-size: 11px; color: #999; line-height: 18px; }
+.src-pill-ok { border-color: rgba(102, 187, 106, 0.5); color: #81c784; }
+.src-pill-warn { border-color: rgba(255, 183, 77, 0.5); color: #ffb74d; }
+.src-pill-live { border-color: rgba(79, 195, 247, 0.5); color: #4fc3f7; }
+
+/* Collection cards */
+.src-ccard { border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 12px 14px; margin: 0 0 10px; background: rgba(255, 255, 255, 0.02); }
+.src-ccard-off { opacity: 0.7; }
+.src-ccard-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.src-ccard-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.src-ccard-name { color: #e8e8e8; font-weight: 600; font-size: 14px; overflow-wrap: anywhere; }
+.src-ccard-name:hover { color: #4fc3f7; }
+.src-switch { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #bbb; cursor: pointer; margin: 0; flex-shrink: 0; }
+.src-switch input { width: 18px; height: 18px; }
+.src-ccard-folder { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #999; margin: 6px 0 0; min-width: 0; }
+.src-ccard-folder code { color: #4fc3f7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.src-ccard-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.src-ccard-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+.src-limit { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #999; margin: 0; }
+.src-limit-input { width: 80px; padding: 3px 6px; }
+.src-btn-warn { color: #ef9a9a; }
+.src-input-bad { border-color: rgba(239, 83, 80, 0.7); }
+
+/* Collections found on the account */
+.src-found { margin-top: 8px; max-height: 320px; overflow-y: auto; }
+.src-found-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 0; border-top: 1px solid rgba(255, 255, 255, 0.05); }
+.src-found-main { min-width: 0; }
+.src-pacing { margin-top: 10px; }
+.src-root-row { margin-top: 12px; }
+.src-root-row code { color: #4fc3f7; font-size: 12px; }
+.src-pacing-toggle { margin-top: 6px; }
+
+/* Folder picker dialog */
+.src-picker { max-width: 560px; display: flex; flex-direction: column; gap: 8px; max-height: 88vh; }
+.src-picker .src-confirm-title { margin-bottom: 2px; }
+.src-picker-tree { width: auto; min-width: 0; height: 320px; max-height: 50vh; border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 6px; }
+.src-picker-result { font-size: 12px; overflow-wrap: anywhere; }
+.src-picker-result code, .src-picker-now code, .src-picker-suggest code { color: #4fc3f7; }
+.src-picker-suggest { font-size: 12px; overflow-wrap: anywhere; }
+
 @media (max-width: 700px) {
   .src-overlay { padding: 0; }
   .src-modal { height: 100vh; max-height: none; border-radius: 0; }
   .src-ft-body { flex-direction: column; }
   .src-tree { width: auto; max-height: 40%; border-right: none; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
   .src-row { flex-wrap: wrap; }
+  .src-modal-header { padding: 14px 14px 10px; }
+  .src-tabs { flex-wrap: wrap; }
+  .src-cs-scroll { padding: 12px 12px 28px; }
+  .src-cs .src-btn { min-height: 40px; }
+  .src-cs .src-btn-sm { min-height: 34px; }
+  .src-cs .src-input { min-height: 40px; font-size: 16px; }  /* 16px: iOS doesn't zoom into the field */
+  .src-cs-actions .src-btn { flex: 1 1 140px; justify-content: center; }
+  .src-ccard-foot { flex-direction: column; align-items: stretch; }
+  .src-ccard-btns .src-btn { flex: 1 1 auto; justify-content: center; }
+  .src-limit-input { width: 90px; min-height: 34px !important; }
+  .src-cs-key .src-cs-row .src-input { flex-basis: 100%; }
+  .src-cs-key .src-cs-row .src-btn { flex: 1 1 auto; justify-content: center; }
+  .src-confirm-overlay { padding: 10px; }
+  .src-picker-tree { height: 50vh; }
 }
+
+/* Moving over from Civitai Collection Sync (Docker) */
+.src-import-toggle { margin-top: 10px; display: block; }
+.src-import { display: flex; flex-direction: column; gap: 8px; }
+.src-import .src-opt { display: flex; flex-direction: column; gap: 3px; }
+.src-import-report { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+.src-import-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 0; border-top: 1px solid rgba(255, 255, 255, 0.05); }
+.src-import-row code { word-break: break-all; }
+.src-coverlap { font-weight: 600; }
