@@ -28,6 +28,7 @@ The default license is set to [AGPL-3.0](/LICENCE). Before publishing any plugin
 |---|---|
 | MRStashHub | One MRStash logo button in the navbar; its menu opens the other plugins' windows, which then drop their own icons. Optional: without it each plugin keeps its icon. |
 | MRStashSanitize | Strips tag-like tokens from filenames, renames and tags; Folder Tags |
+| MRStashSourcerer | Fills scenes from their Civitai Collection Sync sidecars (preview, then apply); Folder Tags |
 | MRStashTranscode | H.264 to H.265 transcoding, codec badge on scene pages |
 | MRStashVRTagger | Audits the "Virtual Reality" tag |
 | MRStashDupManager | phash duplicate finder and review |

@@ -4,5 +4,6 @@ MRStashDeviceAuth https://github.com/mrtoadx/MRStashDeviceAuth.git
 MRStashHub https://github.com/mrtoadx/MRStashHub.git
 MRStashDupManager https://github.com/mrtoadx/MRStashDupManager.git
 MRStashSanitize https://github.com/mrtoadx/MRStashSanitize.git
+MRStashSourcerer https://github.com/mrtoadx/MRStashSourcerer.git
 MRStashTranscode https://github.com/mrtoadx/MRStashTranscode.git
 MRStashVRTagger https://github.com/mrtoadx/MRStashVRTagger.git

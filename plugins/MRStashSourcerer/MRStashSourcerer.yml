@@ -1,0 +1,80 @@
+name: MRStashSourcerer
+description: >
+  Fills scenes from where their files came from. Civitai Info reads the .json sidecars Civitai
+  Collection Sync writes next to each file (title, details, date, code, URLs, creator studio,
+  tags) with a preview before anything is written. Folder Tags tags everything under a library
+  folder and can keep tagging new files added there. Open it with the wand button in the navbar.
+version: 2.0.0
+exec:
+  - python3
+  - "{pluginDir}/MRStashSourcerer.py"
+interface: raw
+tasks:
+  - name: Preview Civitai Info
+    description: Finds every scene with a Civitai Collection Sync sidecar and lists what would change, without writing anything. Review the list in the Sourcerer modal.
+    defaultArgs:
+      mode: civitai_preview
+  - name: Apply Civitai Info
+    description: Writes the changes from the last preview (all of them; the modal can apply a selection).
+    defaultArgs:
+      mode: civitai_apply
+      scene_ids: all
+  - name: Apply Folder Tag Rules
+    description: Re-applies every saved folder tag rule to everything already in its folder.
+    defaultArgs:
+      mode: folder_rules_apply
+hooks:
+  - name: Tag and fill new files
+    description: Adds the tags of matching Folder Tags rules to new scenes, images and galleries, and fills new scenes from their Civitai sidecar.
+    triggeredBy:
+      - Scene.Create.Post
+      - Image.Create.Post
+      - Gallery.Create.Post
+ui:
+  javascript:
+    - MRStashSourcerer.js
+  css:
+    - MRStashSourcerer.css
+  assets:
+    /: assets/
+settings:
+  civitai_creator_as:
+    displayName: "Civitai: record the creator as"
+    description: "studio (default), performer, both or none. Named after the Civitai username, linked to the profile."
+    type: STRING
+  civitai_parent_studio:
+    displayName: "Civitai: parent studio for creators"
+    description: "Default Civitai. Enter - for no parent."
+    type: STRING
+  civitai_tag_mode:
+    displayName: "Civitai: tags"
+    description: "all (default): add the Civitai tags, creating missing ones; existing: only tags Stash already has; none."
+    type: STRING
+  civitai_max_tags:
+    displayName: "Civitai: max tags per scene"
+    description: "0 (default) = all of them. The post's own tags come first."
+    type: NUMBER
+  civitai_extra_tags:
+    displayName: "Civitai: extra tags"
+    description: "Comma-separated tags added to every matched scene, e.g. Civitai."
+    type: STRING
+  civitai_overwrite:
+    displayName: "Civitai: overwrite fields already set"
+    description: "Replace title, details, date, code and studio that are already filled in. URLs and tags are never removed."
+    type: BOOLEAN
+  civitai_skip_prompt:
+    displayName: "Civitai: leave the prompt out of the details"
+    type: BOOLEAN
+  civitai_path_filter:
+    displayName: "Civitai: only paths containing"
+    description: "Comma-separated; limits Preview/Apply (not the hook), e.g. /data/civitai."
+    type: STRING
+  civitai_disable_hook:
+    displayName: "Civitai: don't fill new scenes on scan"
+    type: BOOLEAN
+  folder_tag_rules:
+    displayName: Folder Tag Rules (JSON)
+    description: >
+      Managed from the Folder Tags tab of the Sourcerer modal (wand button in the navbar).
+      New files under a rule's folder get the rule's tags when scanned.
+    type: STRING

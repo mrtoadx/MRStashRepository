@@ -38,7 +38,18 @@ buildPlugin()
     popd > /dev/null
 
     name=$(grep "^name:" "$f" | head -n 1 | cut -d' ' -f2- | sed -e 's/\r//' -e 's/^"\(.*\)"$/\1/')
-    description=$(grep "^description:" "$f" | head -n 1 | cut -d' ' -f2- | sed -e 's/\r//' -e 's/^"\(.*\)"$/\1/')
+    # a folded/literal block (description: > or >-) is joined into one line
+    description=$(awk '
+        /^description:/ {
+            v = $0; sub(/^description:[ \t]*/, "", v)
+            if (v ~ /^[>|][-+]?[ \t]*$/) { block = 1; next }
+            print v; exit
+        }
+        block && /^[ \t]/ { line = $0; gsub(/^[ \t]+|[ \t]+$/, "", line); if (line != "") out = out (out == "" ? "" : " ") line; next }
+        block && /^[ \t]*$/ { next }
+        block { exit }
+        END { if (block) print out }
+    ' "$f" | sed -e 's/\r//g' -e 's/^"\(.*\)"$/\1/' -e "s/'/''/g")
     ymlVersion=$(grep "^version:" "$f" | head -n 1 | cut -d' ' -f2- | sed -e 's/\r//' -e 's/^"\(.*\)"$/\1/')
     version="$ymlVersion-$version"
     IFS=$'\n' dep=$(grep "^# requires:" "$f" | cut -c 12- | sed -e 's/\r//')
@@ -47,7 +58,7 @@ buildPlugin()
     echo "- id: $plugin_id
   name: $name
   metadata:
-    description: $description
+    description: '$description'
   version: $version
   date: $updated
   path: $plugin_id.zip
