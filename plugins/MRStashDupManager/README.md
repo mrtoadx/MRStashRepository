@@ -19,7 +19,7 @@ hood, but with a clean React-based modal in the style of MRStashSanitize.
 
 ## Usage
 
-- Click the duplicate-files icon added to the Stash top navigation bar to open the UI.
+- Click the duplicate-files icon added to the Stash top navigation bar to open the UI. With [MRStashHub](https://github.com/mrtoadx/MRStashHub) installed there is no separate icon: open the MRStash logo menu and choose **Duplicate Manager**.
 - Press **Scan for Duplicates**. When it finishes, each duplicate group is shown with
   the auto-chosen copy to KEEP on the left and the candidate(s) for deletion on the right.
 - For each candidate you can:

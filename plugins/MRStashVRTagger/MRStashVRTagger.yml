@@ -1,6 +1,6 @@
 name: MRStashVRTagger
 description: Audits scenes for the "Virtual Reality" tag. A scene with an MRStash format tag (VR180, VR180TB, VR180Fisheye, VR360, VR360TB, VR360Mono) is VR and one with a flat format tag (3D-SBS-Half, 3D-SBS-Full, Flat) isn't, whatever its aspect; otherwise wide videos should be tagged and tagged videos that aren't wide enough get flagged for removal.
-version: 1.1.0
+version: 1.2.0
 exec:
   - python3
   - "{pluginDir}/MRStashVRTagger.py"

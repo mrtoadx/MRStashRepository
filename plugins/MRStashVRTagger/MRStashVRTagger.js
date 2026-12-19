@@ -387,7 +387,43 @@
 
   // ── Navbar icon ────────────────────────────────────────────────────────────
 
+  const NAV_ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="2" y="7" width="20" height="11" rx="3"></rect>
+    <circle cx="8" cy="12.5" r="2"></circle>
+    <circle cx="16" cy="12.5" r="2"></circle>
+  </svg>`;
+
+  // ── MRStash Hub ────────────────────────────────────────────────────────────
+  // With the MRStashHub plugin installed, the audit is an entry in the MRStash
+  // logo menu (always listed, with the count as its badge) and this plugin draws
+  // no navbar icon of its own. Without it, the icon below appears once an audit
+  // exists.
+  const HUB_ENTRY = {
+    id: "vrtagger", label: "VR Tag Audit",
+    description: "Scenes that need the VR tag added or removed",
+    icon: NAV_ICON, open: openModal, navButtonId: "vra-nav-btn", order: 30,
+  };
+  (window.MRStashHubQueue = window.MRStashHubQueue || []).push(HUB_ENTRY);
+  let hubBadgeLoaded = false;
+  window.addEventListener("mrstash-hub-ready", () => {
+    document.querySelectorAll("#vra-nav-btn").forEach(el => el.remove());
+    if (!hubBadgeLoaded) refreshHubBadge();
+  });
+
+  async function refreshHubBadge() {
+    hubBadgeLoaded = true;
+    const audit = await loadAudit();
+    const total = audit ? audit.needs_add.length + audit.needs_remove.length : 0;
+    HUB_ENTRY.badge = total; // read at registration if the hub loads later
+    if (window.MRStashHub) window.MRStashHub.update(HUB_ENTRY.id, { badge: total });
+  }
+
   async function injectNavButton() {
+  if (window.MRStashHub) {
+    // listed in the MRStash menu instead; fetch the badge count once
+    if (!hubBadgeLoaded) await refreshHubBadge();
+    return;
+  }
   const navbar = document.querySelector(".navbar") || document.querySelector("nav");
   if (!navbar) return;
 
@@ -414,11 +450,7 @@
 
   const btn = document.createElement("button");
   btn.id = "vra-nav-btn";
-  btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-    <rect x="2" y="7" width="20" height="11" rx="3"></rect>
-    <circle cx="8" cy="12.5" r="2"></circle>
-    <circle cx="16" cy="12.5" r="2"></circle>
-  </svg>`;
+  btn.innerHTML = NAV_ICON;
   setNavBadge(btn, total);
   btn.style.cssText = [
     "background:transparent","border:none","color:#aaa","cursor:pointer",
@@ -459,6 +491,7 @@
   // button is patched in place rather than rebuilt, so keyboard focus and
   // hover state on it survive the refresh.
   async function refreshNavButton() {
+    if (window.MRStashHub) return refreshHubBadge();
     const btn = document.getElementById("vra-nav-btn");
     if (!btn || !btn.isConnected) return injectNavButton();
     const audit = await loadAudit();

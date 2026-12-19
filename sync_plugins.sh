@@ -27,7 +27,11 @@ while read -r name url ref <&3; do
         treeish="${ref:-HEAD}"
     else
         src="$tmp/$name"
-        git clone -q --depth 1 ${ref:+--branch "$ref"} "$url" "$src"
+        # a repo that can't be cloned (not pushed yet, network) keeps its last synced copy
+        if ! git clone -q --depth 1 ${ref:+--branch "$ref"} "$url" "$src"; then
+            echo "warning: couldn't clone $name from $url; keeping plugins/$name as it is" >&2
+            continue
+        fi
         treeish=HEAD
     fi
 

@@ -1,6 +1,6 @@
 name: MRStashTranscode
 description: Transcodes h264 scenes to h265. Adds a codec badge to scene pages with a one-click transcode workflow.
-version: 1.3.0
+version: 1.4.0
 exec:
   - python3
   - "{pluginDir}/MRStashTranscode.py"

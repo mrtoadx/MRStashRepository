@@ -3,7 +3,7 @@ description: >-
   Detect duplicate scenes using Stash's built-in perceptual-hash (phash)
   matching and review them side-by-side to keep the best copy and delete or
   remove the rest.
-version: 1.1.0
+version: 1.2.0
 url: https://github.com/mrtoadx/MRStashDupManager
 
 # Serve the plugin's assets/ folder over HTTP so the UI can poll the

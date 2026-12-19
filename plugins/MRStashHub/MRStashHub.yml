@@ -1,0 +1,9 @@
+name: MRStashHub
+description: Puts the MRStash plugins behind one MRStash logo button in the navbar. Each installed MRStash plugin (Sanitize, Transcode, VR Tagger, DupManager, DeviceAuth, Sourcerer) becomes an entry in its menu and opens its own window from there instead of adding its own icon. Without this plugin they keep their own icons.
+version: 1.0.0
+url: https://github.com/mrtoadx/MRStashHub
+ui:
+  javascript:
+    - MRStashHub.js
+  css:
+    - MRStashHub.css

@@ -449,7 +449,29 @@
 
   // Inject a floating "Batch" button into the navbar via DOM
   // (PluginApi.patch on MainNavBar causes React/intl context errors in v0.31)
+  // SVG icon: two arrows forming a cycle (transcode symbol)
+  const NAV_ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="23 4 23 10 17 10"></polyline>
+      <polyline points="1 20 1 14 7 14"></polyline>
+      <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+    </svg>`;
+
+  // ── MRStash Hub ─────────────────────────────────────────────────────────────
+  // With the MRStashHub plugin installed, Batch Transcode is an entry in the
+  // MRStash logo menu and draws no navbar icon of its own. Without it, the icon
+  // below is used. The codec badge on scene pages is unaffected either way.
+  (window.MRStashHubQueue = window.MRStashHubQueue || []).push({
+    id: "transcode", label: "Batch Transcode",
+    description: "H.264 to H.265 for a tag's scenes",
+    icon: NAV_ICON, open: openBatchModal, navButtonId: "st-nav-btn", order: 20,
+  });
+  window.addEventListener("mrstash-hub-ready", () => {
+    const b = document.getElementById("st-nav-btn");
+    if (b) b.remove();
+  });
+
   function injectNavButton() {
+    if (window.MRStashHub) return; // listed in the MRStash menu instead
     if (document.getElementById("st-nav-btn")) return;
 
     // Log navbar structure on first run so we can find the right selector
@@ -469,12 +491,7 @@
     const btn = document.createElement("button");
     btn.id = "st-nav-btn";
     btn.title = "Batch Transcode H.264 → H.265";
-    // SVG icon: two arrows forming a cycle (transcode symbol)
-    btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-      <polyline points="23 4 23 10 17 10"></polyline>
-      <polyline points="1 20 1 14 7 14"></polyline>
-      <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
-    </svg>`;
+    btn.innerHTML = NAV_ICON;
     btn.style.cssText = [
       "background:transparent", "border:none",
       "color:#aaa", "cursor:pointer",

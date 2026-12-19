@@ -847,7 +847,26 @@
 
   // ── Nav button injection ──────────────────────────────────────────────────────
 
+  const NAV_ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+    </svg>`;
+
+  // ── MRStash Hub ───────────────────────────────────────────────────────────────
+  // With the MRStashHub plugin installed, DupManager is an entry in the MRStash
+  // logo menu and draws no navbar icon of its own. Without it, the icon below is used.
+  (window.MRStashHubQueue = window.MRStashHubQueue || []).push({
+    id: "dupmanager", label: "Duplicate Manager",
+    description: "Find and review phash duplicates",
+    icon: NAV_ICON, open: openModal, navButtonId: "dm-nav-btn", order: 40,
+  });
+  window.addEventListener("mrstash-hub-ready", () => {
+    const b = document.getElementById("dm-nav-btn");
+    if (b) b.remove();
+  });
+
   function injectNavButton() {
+    if (window.MRStashHub) return; // listed in the MRStash menu instead
     if (document.getElementById("dm-nav-btn")) return;
     const navbar = document.querySelector(".navbar") || document.querySelector("nav");
     if (!navbar) return;
@@ -860,10 +879,7 @@
     const btn = document.createElement("button");
     btn.id = "dm-nav-btn";
     btn.title = "Duplicate File Manager";
-    btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-      <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
-      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
-    </svg>`;
+    btn.innerHTML = NAV_ICON;
     btn.style.cssText = [
       "background:transparent", "border:none", "color:#aaa", "cursor:pointer",
       "padding:6px", "display:inline-flex", "align-items:center",

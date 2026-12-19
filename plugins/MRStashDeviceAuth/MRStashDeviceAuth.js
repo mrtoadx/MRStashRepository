@@ -1,5 +1,11 @@
 /**
- * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.9.0
+ * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.10.0
+ *
+ * Changelog v0.10.0
+ * -----------------
+ * - Registers with MRStashHub: when that plugin is installed, DeviceAuth is
+ *   an entry in the MRStash logo menu (sidecar status dot, pending badge)
+ *   instead of having its own navbar icon.
  *
  * Changelog v0.9.0
  * ----------------
@@ -299,13 +305,52 @@
         return b;
     }
 
+    // -------------------------------------------------------------------------
+    // MRStash Hub
+    // -------------------------------------------------------------------------
+    // With the MRStashHub plugin installed, DeviceAuth is an entry in the
+    // MRStash logo menu (status dot + pending badge) and draws no navbar icon of
+    // its own. Without it, the icon above is used.
+
+    const HUB_ENTRY = {
+        id: "deviceauth", label: "Device Auth",
+        description: "Pair headsets, review headset requests",
+        icon: ICON_SVG, open: openDeviceAuthModal, navButtonId: "sda-nav-icon", order: 60,
+    };
+    let hubSent = "";
+
+    function _hubState() {
+        const n = sidecarRunning ? _pendingTotal() : 0;
+        const text = sidecarRunning ? "online" : (startInFlight ? "starting…" : "offline");
+        return { badge: n, status: { color: _iconColor(), text: `Sidecar ${text}` } };
+    }
+
+    function syncHub() {
+        const state = _hubState();
+        Object.assign(HUB_ENTRY, state); // read at registration if the hub loads later
+        const key = JSON.stringify(state);
+        if (!window.MRStashHub || key === hubSent) return;
+        hubSent = key;
+        window.MRStashHub.update(HUB_ENTRY.id, state);
+    }
+
+    Object.assign(HUB_ENTRY, _hubState());
+    (window.MRStashHubQueue = window.MRStashHubQueue || []).push(HUB_ENTRY);
+    window.addEventListener("mrstash-hub-ready", () => {
+        document.getElementById("sda-nav-icon")?.remove();
+        navIcon = null;
+        syncHub();
+    });
+
     function updateNavIcon() {
+        if (window.MRStashHub) { syncHub(); return; }
         if (navIcon && document.contains(navIcon)) {
             _applyState(navIcon);
         }
     }
 
     function ensureNavIcon() {
+        if (window.MRStashHub) { syncHub(); return; } // listed in the MRStash menu instead
         if (navIcon && document.contains(navIcon)) {
             _applyState(navIcon);
             return;

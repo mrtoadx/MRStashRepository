@@ -1358,7 +1358,25 @@
 
   // ── Nav button injection ──────────────────────────────────────────────────────
 
+  const NAV_ICON = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+    </svg>`;
+
+  // ── MRStash Hub ───────────────────────────────────────────────────────────────
+  // With the MRStashHub plugin installed, Sanitize is an entry in the MRStash logo
+  // menu and draws no navbar icon of its own. Without it, the icon below is used.
+  (window.MRStashHubQueue = window.MRStashHubQueue || []).push({
+    id: "sanitize", label: "Filename Sanitizer",
+    description: "Strip tag tokens from filenames, Folder Tags",
+    icon: NAV_ICON, open: openModal, navButtonId: "ss-nav-btn", order: 10,
+  });
+  window.addEventListener("mrstash-hub-ready", () => {
+    const b = document.getElementById("ss-nav-btn");
+    if (b) b.remove();
+  });
+
   function injectNavButton() {
+    if (window.MRStashHub) return; // listed in the MRStash menu instead
     if (document.getElementById("ss-nav-btn")) return;
     const navbar = document.querySelector(".navbar") || document.querySelector("nav");
     if (!navbar) return;
@@ -1371,9 +1389,7 @@
     const btn = document.createElement("button");
     btn.id = "ss-nav-btn";
     btn.title = "Filename Sanitizer / Folder Tags";
-    btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
-    </svg>`;
+    btn.innerHTML = NAV_ICON;
     btn.style.cssText = [
       "background:transparent","border:none","color:#aaa","cursor:pointer",
       "padding:6px","display:inline-flex","align-items:center",
