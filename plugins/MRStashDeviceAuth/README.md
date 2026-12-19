@@ -158,6 +158,34 @@ built-in VideoPlayer without a third-party plugin (AVPro Video, HISPlayer).
 | POST | `/graphql` | Bearer token | Authenticated GraphQL proxy |
 | GET | `/stream/<id>` | ?token= | Authenticated stream proxy |
 | GET | `/` | none | Approval / management UI |
+| GET | `/plugins` | Bearer token | MRStash plugins the headset can drive (`enabled: false` unless **Plugin tools for headsets** is on) |
+| POST | `/plugins/run` | Bearer token | Start an allowlisted MRStash plugin task `{plugin, task, args}` → `{job_id}` |
+| GET | `/plugins/<id>/assets/<file>` | Bearer token | A plugin task's report file (e.g. `audit.json`, `sanitize_report.json`) |
+| POST | `/plugins/sanitize/folder-rules` | Bearer token | Save MRStashSanitize's Folder Tags rules |
+
+---
+
+## MR Stash plugin tools (headset)
+
+The MR Stash button in the headset's Stash Browser opens tools for the other
+MRStash plugins: Filename Sanitizer (MRStashSanitize, with its Folder Tags),
+VR Tagger (MRStashVRTagger), Duplicate Manager and Transcode. The headset
+doesn't do the work itself. It asks the sidecar to start the plugin's own task
+(`runPluginTask`) and reads the report the task writes to the plugin's
+`assets/` folder, as the plugin's page in Stash does. Install the plugins in
+Stash as usual.
+
+This is **off by default**. Turn on **Device Auth → Settings → Plugin tools
+for headsets** in Stash. While it is on:
+
+- `/plugins/run` starts only the tasks listed in `PLUGIN_TOOLS` in
+  `MRStashDeviceAuth_sidecar.py`, with only the listed arguments. The headset
+  always transcodes to a new file (`copy_to_new` is forced on); it never
+  overwrites an original.
+- `/graphql` also accepts `tagCreate`, `bulkSceneUpdate`, `bulkImageUpdate` and
+  `bulkGalleryUpdate` from paired devices (`PLUGIN_TOOL_MUTATIONS`). The
+  plugins' own UIs use these to create tags and tag everything under a folder.
+- Applying the Filename Sanitizer renames and moves files on disk.
 
 ---
 

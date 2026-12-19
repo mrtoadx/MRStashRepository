@@ -1,6 +1,6 @@
 name: MRStashSanitize
-description: Detects tag-like tokens in filenames (_BigAss, #BlowJob, CamelCase, etc.), strips them, renames the file, and adds the corresponding Stash tags. Presents a batch review UI before applying any changes.
-version: 1.0.0
+description: Detects tag-like tokens in filenames (_BigAss, #BlowJob, CamelCase, etc.), strips them, renames the file, and adds the corresponding Stash tags. Presents a batch review UI before applying any changes. Its Folder Tags tab tags everything under a library folder and can keep tagging new files added there.
+version: 1.1.0
 exec:
   - python3
   - "{pluginDir}/MRStashSanitize.py"
@@ -14,6 +14,13 @@ tasks:
     description: Applies accepted changes - renames files and updates scene tags. Triggered by the UI; do not run manually.
     defaultArgs:
       mode: Apply Sanitization
+hooks:
+  - name: Tag new files by folder
+    description: Adds the tags of matching Folder Tags rules to new scenes, images and galleries found by a scan.
+    triggeredBy:
+      - Scene.Create.Post
+      - Image.Create.Post
+      - Gallery.Create.Post
 ui:
   javascript:
     - MRStashSanitize.js
@@ -28,3 +35,9 @@ settings:
       When enabled, tokens prefixed with _ or # that do not match any Stash tag
       (e.g. _4K, #720p, _SomeJunk) are also removed from the filename. Default is true.
     type: BOOLEAN
+  folder_tag_rules:
+    displayName: Folder Tag Rules (JSON)
+    description: >
+      Managed from the Folder Tags tab of the Filename Sanitizer (pencil button in
+      the navbar). New files under a rule's folder get the rule's tags when scanned.
+    type: STRING

@@ -752,6 +752,97 @@ def _write_report(data):
         json.dump(data, f)
 
 
+# ── Folder tag rules (hook) ───────────────────────────────────────────────────
+#
+# Rules are saved by the Folder Tags tab in the UI as a JSON list in the
+# folder_tag_rules plugin setting:
+#   [{"folder_path": "/data/Inbox", "tags": [{"id": "12", "name": "Inbox"}],
+#     "kinds": ["scenes", "images", "galleries"]}]
+# The Create.Post hooks add a rule's tags to each new scene/image/gallery whose
+# file (or gallery folder) is in the rule's folder or below it.
+
+FOLDER_RULES_SETTING = "folder_tag_rules"
+ALL_KINDS = ["scenes", "images", "galleries"]
+
+# hook entity -> (rule kind, find query, bulk mutation, bulk input type, path fields)
+HOOK_ENTITIES = {
+    "Scene":   ("scenes",    "findScene",   "bulkSceneUpdate",   "BulkSceneUpdateInput",   "files { path }"),
+    "Image":   ("images",    "findImage",   "bulkImageUpdate",   "BulkImageUpdateInput",   "files { path }"),
+    "Gallery": ("galleries", "findGallery", "bulkGalleryUpdate", "BulkGalleryUpdateInput", "files { path } folder { path }"),
+}
+
+
+def load_folder_rules(url, apikey):
+    res = graphql_query(url, apikey, "query { configuration { plugins } }")
+    plugins_cfg = ((res.get("data") or {}).get("configuration") or {}).get("plugins") or {}
+    raw = (plugins_cfg.get("MRStashSanitize") or {}).get(FOLDER_RULES_SETTING) or "[]"
+    try:
+        rules = json.loads(raw)
+    except ValueError:
+        log.warning("%s is not valid JSON; ignoring it", FOLDER_RULES_SETTING)
+        return []
+    if not isinstance(rules, list):
+        return []
+    return [r for r in rules
+            if isinstance(r, dict) and r.get("folder_path") and isinstance(r.get("tags"), list)]
+
+
+def path_is_under(path, folder):
+    """True if path is folder itself or anywhere below it (/ or \\ separators)."""
+    folder = folder.rstrip("/\\")
+    if path == folder:
+        return True
+    return path.startswith(folder) and path[len(folder):len(folder) + 1] in ("/", "\\")
+
+
+def matching_tag_ids(rules, kind, paths):
+    tag_ids = []
+    for rule in rules:
+        if kind not in (rule.get("kinds") or ALL_KINDS):
+            continue
+        if not any(path_is_under(p, rule["folder_path"]) for p in paths):
+            continue
+        for t in rule["tags"]:
+            tid = str(t.get("id", "")) if isinstance(t, dict) else ""
+            if tid and tid not in tag_ids:
+                tag_ids.append(tid)
+    return tag_ids
+
+
+def hook_folder_tags(url, apikey, hook_ctx):
+    hook_type = hook_ctx.get("type", "")          # e.g. "Scene.Create.Post"
+    entity    = hook_type.split(".")[0]
+    item_id   = hook_ctx.get("id")
+    if entity not in HOOK_ENTITIES or not item_id:
+        return
+    kind, find, bulk, input_type, fields = HOOK_ENTITIES[entity]
+
+    rules = load_folder_rules(url, apikey)
+    if not rules:
+        return
+
+    res = graphql_query(url, apikey, f"query Item($id: ID!) {{ {find}(id: $id) {{ {fields} }} }}",
+                        {"id": str(item_id)})
+    item = (res.get("data") or {}).get(find)
+    if not item:
+        log.warning("%s %s not found for folder tag hook", entity, item_id)
+        return
+    paths = [f["path"] for f in item.get("files") or []]
+    if item.get("folder"):
+        paths.append(item["folder"]["path"])
+
+    tag_ids = matching_tag_ids(rules, kind, paths)
+    if not tag_ids:
+        return
+    res = graphql_query(url, apikey,
+                        f"mutation Tag($input: {input_type}!) {{ {bulk}(input: $input) {{ id }} }}",
+                        {"input": {"ids": [str(item_id)], "tag_ids": {"ids": tag_ids, "mode": "ADD"}}})
+    if res.get("errors"):
+        log.error("Folder tag rule failed for %s %s: %s", entity, item_id, res["errors"][0].get("message"))
+    else:
+        print(f"Folder tags: added tag ids {tag_ids} to {entity} {item_id}", flush=True)
+
+
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 def main():
@@ -789,6 +880,12 @@ def main():
         task_name = input_data.get("task", {}).get("name", "")
 
     plugin_args = raw_args if isinstance(raw_args, dict) else {}
+
+    hook_ctx = plugin_args.get("hookContext")
+    if isinstance(hook_ctx, dict):
+        hook_folder_tags(url, apikey, hook_ctx)
+        return
+
     print(f"Task={task_name!r} PluginDir={PLUGIN_DIR!r}", flush=True)
 
     if task_name == "Scan for Dirty Filenames":

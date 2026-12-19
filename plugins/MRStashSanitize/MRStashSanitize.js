@@ -30,7 +30,7 @@
       `mutation RunPluginTask($plugin_id: ID!, $task_name: String!, $args: [PluginArgInput!]) {
         runPluginTask(plugin_id: $plugin_id, task_name: $task_name, args: $args)
       }`,
-      { plugin_id: "MRStashSanitize", task_name: taskName, args: args || [] }
+      { plugin_id: PLUGIN_ID, task_name: taskName, args: args || [] }
     );
   }
 
@@ -419,7 +419,7 @@
 
   // ── Main Modal ────────────────────────────────────────────────────────────────
 
-  function SanitizeModal({ onClose }) {
+  function SanitizeModal({ onClose, hidden, viewTabs }) {
     const [phase, setPhase]               = useState("idle");
     const [scanStatus, setScanStatus]     = useState(null);
     const [report, setReport]             = useState(null);
@@ -700,6 +700,7 @@
 
     return ce("div", {
       className: "ss-overlay",
+      style: hidden ? { display: "none" } : undefined,
       onMouseDown: e => { pressOnBackdropRef.current = e.target === e.currentTarget; },
       onClick: e => {
         const pressOnBackdrop = pressOnBackdropRef.current;
@@ -712,6 +713,7 @@
         // Header
         ce("div", { className: "ss-modal-header" },
           ce("div", { className: "ss-header-left" },
+            viewTabs,
             ce("h2", null, "Filename Sanitizer"),
             ce("p", { className: "ss-subtitle" },
               "Detect tag-like tokens, fix filenames, move scenes to studio folders, and tag scenes missing studio assignments."
@@ -843,6 +845,500 @@
     );
   }
 
+  // ── Folder Tags ───────────────────────────────────────────────────────────────
+  //
+  // Tag everything under a library folder: pick a folder from the library tree,
+  // pick tags, and bulk-add them to every scene, image and gallery whose file
+  // (or gallery folder) is in that folder or any folder below it. A folder +
+  // tags pair can be saved as a rule; the plugin's Create.Post hooks
+  // (MRStashSanitize.py) then tag new files in that folder as they're scanned.
+
+  const PLUGIN_ID     = "MRStashSanitize";
+  const RULES_SETTING = "folder_tag_rules";
+  const BULK_CHUNK    = 500;
+
+  const KINDS = [
+    { key: "scenes",    label: "Scenes",    find: "findScenes",    filterArg: "scene_filter",   filterType: "SceneFilterType",   list: "scenes",    bulk: "bulkSceneUpdate",   bulkInput: "BulkSceneUpdateInput" },
+    { key: "images",    label: "Images",    find: "findImages",    filterArg: "image_filter",   filterType: "ImageFilterType",   list: "images",    bulk: "bulkImageUpdate",   bulkInput: "BulkImageUpdateInput" },
+    { key: "galleries", label: "Galleries", find: "findGalleries", filterArg: "gallery_filter", filterType: "GalleryFilterType", list: "galleries", bulk: "bulkGalleryUpdate", bulkInput: "BulkGalleryUpdateInput" },
+  ];
+  const ALL_KIND_KEYS = KINDS.map(k => k.key);
+
+  async function loadPluginConfig() {
+    const d = await gqlQuery(`query { configuration { plugins } }`);
+    return ((d.configuration || {}).plugins || {})[PLUGIN_ID] || {};
+  }
+
+  function parseRules(cfg) {
+    try {
+      const r = JSON.parse(cfg[RULES_SETTING] || "[]");
+      return Array.isArray(r) ? r.filter(x => x && x.folder_path && Array.isArray(x.tags)) : [];
+    } catch (_) {
+      WARN("folder_tag_rules setting is not valid JSON; ignoring it");
+      return [];
+    }
+  }
+
+  async function saveRules(rules) {
+    // configurePlugin replaces the plugin's whole settings map, so merge.
+    const cfg = await loadPluginConfig();
+    await gqlQuery(
+      `mutation ConfigurePlugin($id: ID!, $input: Map!) { configurePlugin(plugin_id: $id, input: $input) }`,
+      { id: PLUGIN_ID, input: { ...cfg, [RULES_SETTING]: JSON.stringify(rules) } }
+    );
+  }
+
+  async function fetchAllTags() {
+    const d = await gqlQuery(`query { allTags { id name aliases } }`);
+    return d.allTags || [];
+  }
+
+  const FOLDER_FIELDS = `id path basename sub_folders { id path basename }`;
+
+  function sortFolders(list) {
+    return [...(list || [])].sort((a, b) =>
+      a.basename.localeCompare(b.basename, undefined, { numeric: true, sensitivity: "base" }));
+  }
+
+  async function fetchFolderById(id) {
+    const d = await gqlQuery(`query F($id: ID) { findFolder(id: $id) { ${FOLDER_FIELDS} } }`, { id });
+    return d.findFolder;
+  }
+
+  // findFolder(path) errors when the folder isn't in the database (not scanned yet).
+  async function fetchFolderByPath(path) {
+    const candidates = [path, path.replace(/[\\/]+$/, "")].filter((p, i, a) => p && a.indexOf(p) === i);
+    for (const p of candidates) {
+      try {
+        const d = await gqlQuery(`query F($path: String) { findFolder(path: $path) { ${FOLDER_FIELDS} } }`, { path: p });
+        if (d.findFolder) return d.findFolder;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  async function fetchLibraryRoots() {
+    const d = await gqlQuery(`query { configuration { general { stashes { path } } } }`);
+    const stashes = ((d.configuration || {}).general || {}).stashes || [];
+    const roots = [];
+    for (const s of stashes) {
+      const f = await fetchFolderByPath(s.path);
+      roots.push(f ? { ...f, sub_folders: sortFolders(f.sub_folders) } : { id: null, path: s.path, basename: s.path, missing: true });
+    }
+    return roots;
+  }
+
+  // Filter matching everything in `folder` or below. Scene/image files match on
+  // their parent folder (depth -1 = all descendants, the folder itself included).
+  // A folder-based gallery's parent_folder is the folder *above* it, so the
+  // gallery of the picked folder itself is OR'd in by path.
+  function kindFilter(kindKey, folder) {
+    const pf = { value: [folder.id], modifier: "INCLUDES", depth: -1 };
+    if (kindKey === "galleries") {
+      return { parent_folder: pf, OR: { folders_filter: { path: { value: folder.path, modifier: "EQUALS" } } } };
+    }
+    return { files_filter: { parent_folder: pf } };
+  }
+
+  async function countKind(kind, folder) {
+    const d = await gqlQuery(
+      `query C($f: ${kind.filterType}) { ${kind.find}(${kind.filterArg}: $f, filter: { per_page: 1 }) { count } }`,
+      { f: kindFilter(kind.key, folder) }
+    );
+    return d[kind.find].count;
+  }
+
+  async function idsOfKind(kind, folder) {
+    const d = await gqlQuery(
+      `query I($f: ${kind.filterType}) { ${kind.find}(${kind.filterArg}: $f, filter: { per_page: -1 }) { ${kind.list} { id } } }`,
+      { f: kindFilter(kind.key, folder) }
+    );
+    return d[kind.find][kind.list].map(x => x.id);
+  }
+
+  async function bulkSetTags(kind, ids, tagIds, mode, onChunk) {
+    for (let i = 0; i < ids.length; i += BULK_CHUNK) {
+      const chunk = ids.slice(i, i + BULK_CHUNK);
+      await gqlQuery(
+        `mutation B($input: ${kind.bulkInput}!) { ${kind.bulk}(input: $input) { id } }`,
+        { input: { ids: chunk, tag_ids: { ids: tagIds, mode } } }
+      );
+      if (onChunk) onChunk(Math.min(i + BULK_CHUNK, ids.length), ids.length);
+    }
+  }
+
+  // Add (mode "ADD") or remove ("REMOVE") tagIds on every item of the chosen
+  // kinds under folder. Returns { scenes: n, images: n, galleries: n }.
+  async function tagFolder(folder, tagIds, kindKeys, mode, onProgress) {
+    const done = {};
+    for (const kind of KINDS) {
+      if (!kindKeys.includes(kind.key)) continue;
+      if (onProgress) onProgress(`Finding ${kind.label.toLowerCase()}…`);
+      const ids = await idsOfKind(kind, folder);
+      await bulkSetTags(kind, ids, tagIds, mode, (n, total) => {
+        if (onProgress) onProgress(`${mode === "ADD" ? "Tagging" : "Untagging"} ${kind.label.toLowerCase()} ${n}/${total}…`);
+      });
+      done[kind.key] = ids.length;
+    }
+    return done;
+  }
+
+  function describeCounts(done) {
+    const parts = KINDS.filter(k => done[k.key] !== undefined).map(k => `${done[k.key]} ${k.label.toLowerCase()}`);
+    return parts.join(", ") || "nothing";
+  }
+
+  function findTagByName(allTags, name) {
+    const n = name.trim().toLowerCase();
+    return allTags.find(t => t.name.toLowerCase() === n) ||
+           allTags.find(t => (t.aliases || []).some(a => a.toLowerCase() === n)) || null;
+  }
+
+  function FolderNode({ node, depth, selectedId, onSelect, expanded, onToggle, childrenById }) {
+    const isOpen = expanded.has(node.id);
+    const children = childrenById[node.id] || node.sub_folders;
+    const hasKids = !children || children.length > 0;
+    return ce(React.Fragment, null,
+      ce("div", {
+        className: `ft-node ${selectedId === node.id ? "ft-node-selected" : ""} ${node.missing ? "ft-node-missing" : ""}`,
+        style: { paddingLeft: 8 + depth * 16 },
+        title: node.missing ? "Not in the Stash database yet; run a scan first." : node.path,
+        onClick: () => { if (!node.missing) onSelect(node); },
+      },
+        ce("span", {
+          className: "ft-caret",
+          onClick: e => { e.stopPropagation(); if (hasKids && !node.missing) onToggle(node); },
+        }, node.missing || !hasKids ? "" : (isOpen ? "▾" : "▸")),
+        ce(IconFolder), " ",
+        ce("span", { className: "ft-node-name" }, depth === 0 ? node.path : node.basename)
+      ),
+      isOpen && (children || []).map(c =>
+        ce(FolderNode, { key: c.id, node: c, depth: depth + 1, selectedId, onSelect, expanded, onToggle, childrenById })
+      )
+    );
+  }
+
+  function FolderTagModal({ onClose, hidden, viewTabs }) {
+    const [roots, setRoots]               = useState(null);
+    const [childrenById, setChildrenById] = useState({});
+    const [expanded, setExpanded]         = useState(new Set());
+    const [selected, setSelected]         = useState(null);
+    const [counts, setCounts]             = useState(null);
+    const [kinds, setKinds]               = useState(new Set(ALL_KIND_KEYS));
+    const [allTags, setAllTags]           = useState([]);
+    const [tagInput, setTagInput]         = useState("");
+    const [pickedTags, setPickedTags]     = useState([]);   // [{ id|null, name }]
+    const [saveRule, setSaveRule]         = useState(true);
+    const [rules, setRules]               = useState([]);
+    const [busy, setBusy]                 = useState(false);
+    const [progress, setProgress]         = useState("");
+    const [message, setMessage]           = useState("");
+    const [errorMsg, setErrorMsg]         = useState("");
+    const pressOnBackdropRef = useRef(false);
+    const countReqRef        = useRef(0);
+
+    useEffect(() => {
+      fetchLibraryRoots().then(r => {
+        setRoots(r);
+        setExpanded(new Set(r.filter(x => x.id).map(x => x.id)));
+      }).catch(e => setErrorMsg("Couldn't load library folders: " + e.message));
+      fetchAllTags().then(setAllTags).catch(() => {});
+      loadPluginConfig().then(cfg => setRules(parseRules(cfg))).catch(() => {});
+    }, []);
+
+    async function toggleNode(node) {
+      const next = new Set(expanded);
+      if (next.has(node.id)) { next.delete(node.id); setExpanded(next); return; }
+      next.add(node.id);
+      setExpanded(next);
+      if (!childrenById[node.id]) {
+        try {
+          const f = await fetchFolderById(node.id);
+          setChildrenById(prev => ({ ...prev, [node.id]: sortFolders(f.sub_folders) }));
+        } catch (e) {
+          setErrorMsg("Couldn't load sub-folders: " + e.message);
+        }
+      }
+    }
+
+    async function refreshCounts(folder) {
+      const req = ++countReqRef.current;
+      setCounts(null);
+      try {
+        const out = {};
+        for (const kind of KINDS) out[kind.key] = await countKind(kind, folder);
+        if (req === countReqRef.current) setCounts(out);
+      } catch (e) {
+        if (req === countReqRef.current) setErrorMsg("Couldn't count items: " + e.message);
+      }
+    }
+
+    function selectFolder(folder) {
+      setSelected(folder);
+      setMessage("");
+      setErrorMsg("");
+      refreshCounts(folder);
+    }
+
+    function addTagFromInput(nameArg) {
+      const name = (nameArg !== undefined ? nameArg : tagInput).trim();
+      if (!name) return;
+      const existing = findTagByName(allTags, name);
+      const entry = existing ? { id: existing.id, name: existing.name } : { id: null, name };
+      if (!pickedTags.some(t => t.name.toLowerCase() === entry.name.toLowerCase())) {
+        setPickedTags([...pickedTags, entry]);
+      }
+      setTagInput("");
+    }
+
+    // Create any picked tags that don't exist yet; returns the resolved list.
+    async function resolveTags() {
+      let tags = allTags;
+      const out = [];
+      for (const t of pickedTags) {
+        if (t.id) { out.push(t); continue; }
+        const existing = findTagByName(tags, t.name);
+        if (existing) { out.push({ id: existing.id, name: existing.name }); continue; }
+        const created = await createTag(t.name);
+        tags = [...tags, { ...created, aliases: [] }];
+        out.push({ id: created.id, name: created.name });
+      }
+      setAllTags(tags);
+      setPickedTags(out);
+      return out;
+    }
+
+    async function run(mode) {
+      if (!selected || pickedTags.length === 0 || kinds.size === 0) return;
+      const kindKeys = ALL_KIND_KEYS.filter(k => kinds.has(k));
+      const total = kindKeys.reduce((s, k) => s + ((counts && counts[k]) || 0), 0);
+      const verb = mode === "ADD" ? "Add" : "Remove";
+      const names = pickedTags.map(t => t.name).join(", ");
+      if (!window.confirm(`${verb} ${names} ${mode === "ADD" ? "to" : "from"} ${total} item(s) under\n${selected.path}?`)) return;
+
+      setBusy(true); setMessage(""); setErrorMsg("");
+      try {
+        const tags = await resolveTags();
+        const tagIds = tags.map(t => t.id);
+        const done = await tagFolder(selected, tagIds, kindKeys, mode, setProgress);
+        let msg = `${mode === "ADD" ? "Tagged" : "Untagged"} ${describeCounts(done)} under ${selected.path}.`;
+        if (mode === "ADD" && saveRule) {
+          const next = [...rules];
+          const existing = next.find(r => r.folder_path === selected.path);
+          if (existing) {
+            for (const t of tags) if (!existing.tags.some(x => x.id === t.id)) existing.tags.push(t);
+            existing.kinds = ALL_KIND_KEYS.filter(k => (existing.kinds || []).includes(k) || kindKeys.includes(k));
+          } else {
+            next.push({ folder_path: selected.path, tags, kinds: kindKeys });
+          }
+          await saveRules(next);
+          setRules(next);
+          msg += " Saved as a rule: new files in this folder get these tags as they're scanned.";
+        }
+        setMessage(msg);
+      } catch (e) {
+        setErrorMsg(`${verb} failed: ${e.message}`);
+      } finally {
+        setBusy(false); setProgress("");
+      }
+    }
+
+    async function deleteRule(idx) {
+      const r = rules[idx];
+      if (!window.confirm(`Delete the rule for ${r.folder_path}?\n(Tags already applied stay on the files.)`)) return;
+      const next = rules.filter((_, i) => i !== idx);
+      try { await saveRules(next); setRules(next); }
+      catch (e) { setErrorMsg("Couldn't save rules: " + e.message); }
+    }
+
+    async function applyAllRules() {
+      if (rules.length === 0) return;
+      setBusy(true); setMessage(""); setErrorMsg("");
+      const lines = [];
+      try {
+        for (const r of rules) {
+          const folder = await fetchFolderByPath(r.folder_path);
+          if (!folder) { lines.push(`${r.folder_path}: folder not found (not scanned yet?)`); continue; }
+          const tagIds = r.tags.map(t => t.id).filter(id => allTags.length === 0 || allTags.some(t => t.id === id));
+          if (tagIds.length === 0) { lines.push(`${r.folder_path}: its tags no longer exist`); continue; }
+          const done = await tagFolder(folder, tagIds, r.kinds || ALL_KIND_KEYS, "ADD",
+            p => setProgress(`${r.folder_path}: ${p}`));
+          lines.push(`${r.folder_path}: ${describeCounts(done)}`);
+        }
+        setMessage("Applied all rules. " + lines.join(" · "));
+      } catch (e) {
+        setErrorMsg("Applying rules failed: " + e.message);
+      } finally {
+        setBusy(false); setProgress("");
+      }
+    }
+
+    function tagLabel(t) {
+      const live = allTags.find(x => x.id === t.id);
+      return live ? live.name : `${t.name} (deleted)`;
+    }
+
+    const folderBase = selected ? (selected.basename || basename(selected.path)) : "";
+    const canRun = selected && pickedTags.length > 0 && kinds.size > 0 && !busy;
+    const tagListId = "ft-tag-options";
+
+    return ce("div", {
+      className: "ss-overlay",
+      style: hidden ? { display: "none" } : undefined,
+      onMouseDown: e => { pressOnBackdropRef.current = e.target === e.currentTarget; },
+      onClick: e => {
+        const pressOnBackdrop = pressOnBackdropRef.current;
+        pressOnBackdropRef.current = false;
+        if (pressOnBackdrop && e.target === e.currentTarget && !busy) onClose();
+      },
+    },
+      ce("div", { className: "ss-modal" },
+        ce("div", { className: "ss-modal-header" },
+          ce("div", { className: "ss-header-left" },
+            viewTabs,
+            ce("h2", null, "Folder Tags"),
+            ce("p", { className: "ss-subtitle" },
+              "Pick a library folder and add tags to every scene, image and gallery in it and in all its sub-folders."
+            )
+          ),
+          ce("button", { className: "ss-close-btn", onClick: onClose, disabled: busy }, ce(IconX))
+        ),
+
+        errorMsg && ce("div", { className: "ss-error-bar" }, errorMsg),
+        message && ce("div", { className: "ss-success-bar" }, message),
+
+        ce("div", { className: "ft-body" },
+          // Folder tree
+          ce("div", { className: "ft-tree" },
+            roots === null
+              ? ce("div", { className: "ft-muted" }, ce(IconSpinner), " Loading folders…")
+              : roots.length === 0
+                ? ce("div", { className: "ft-muted" }, "No library paths configured.")
+                : roots.map(r => ce(FolderNode, {
+                    key: r.id || r.path, node: r, depth: 0, selectedId: selected && selected.id,
+                    onSelect: selectFolder, expanded, onToggle: toggleNode, childrenById,
+                  }))
+          ),
+
+          // Action panel
+          ce("div", { className: "ft-panel" },
+            !selected
+              ? ce("div", { className: "ft-muted" }, "Select a folder on the left.")
+              : ce(React.Fragment, null,
+                  ce("div", { className: "ft-label" }, "Folder"),
+                  ce("code", { className: "ft-path" }, selected.path),
+
+                  ce("div", { className: "ft-label" }, "Include"),
+                  ce("div", { className: "ft-kinds" },
+                    KINDS.map(k => ce("label", { key: k.key, className: "ft-kind" },
+                      ce("input", {
+                        type: "checkbox", checked: kinds.has(k.key), disabled: busy,
+                        onChange: () => {
+                          const next = new Set(kinds);
+                          if (next.has(k.key)) next.delete(k.key); else next.add(k.key);
+                          setKinds(next);
+                        },
+                      }),
+                      ` ${k.label} `,
+                      ce("span", { className: "ft-count" }, counts ? `(${counts[k.key]})` : "(…)")
+                    ))
+                  ),
+
+                  ce("div", { className: "ft-label" }, "Tags"),
+                  ce("div", { className: "ss-tags-row" },
+                    pickedTags.length === 0 && ce("span", { className: "ft-muted" }, "No tags picked yet."),
+                    pickedTags.map(t => ce("span", {
+                      key: t.name, className: `ss-tag-chip ${t.id ? "ss-tag-existing" : "ss-tag-new"}`,
+                      title: t.id ? "Existing tag" : "New tag; created when you apply",
+                    },
+                      ce(IconTag), " ", t.name, t.id ? "" : " (new)",
+                      ce("button", {
+                        className: "ft-chip-x", disabled: busy, title: "Remove",
+                        onClick: () => setPickedTags(pickedTags.filter(x => x !== t)),
+                      }, "×")
+                    ))
+                  ),
+                  ce("div", { className: "ft-tag-input-row" },
+                    ce("input", {
+                      className: "ss-search ft-tag-input", type: "text", list: tagListId,
+                      placeholder: "Type a tag name, Enter to add", value: tagInput, disabled: busy,
+                      onChange: e => setTagInput(e.target.value),
+                      onKeyDown: e => { if (e.key === "Enter") { e.preventDefault(); addTagFromInput(); } },
+                    }),
+                    ce("datalist", { id: tagListId },
+                      allTags.map(t => ce("option", { key: t.id, value: t.name }))
+                    ),
+                    ce("button", { className: "ss-btn ss-btn-secondary", onClick: () => addTagFromInput(), disabled: busy || !tagInput.trim() },
+                      ce(IconPlus), " Add"),
+                    ce("button", {
+                      className: "ss-btn ss-btn-secondary", disabled: busy,
+                      title: "Add a tag named after this folder",
+                      onClick: () => addTagFromInput(folderBase),
+                    }, ce(IconFolder), ` "${folderBase}"`)
+                  ),
+
+                  ce("label", { className: "ft-save-rule" },
+                    ce("input", { type: "checkbox", checked: saveRule, disabled: busy, onChange: () => setSaveRule(!saveRule) }),
+                    " Also tag new files added to this folder later (save as a rule)"
+                  ),
+
+                  ce("div", { className: "ft-actions" },
+                    ce("button", { className: "ss-btn ss-btn-primary", disabled: !canRun, onClick: () => run("ADD") },
+                      ce(IconTag), " Add tags"),
+                    ce("button", { className: "ss-btn ss-btn-secondary", disabled: !canRun, onClick: () => run("REMOVE"),
+                      title: "Remove these tags from everything in the folder" }, "Remove tags"),
+                    busy && ce("span", { className: "ss-applying-msg" }, ce(IconSpinner), " ", progress || "Working…")
+                  )
+                )
+          )
+        ),
+
+        // Rules
+        ce("div", { className: "ft-rules" },
+          ce("div", { className: "ft-rules-head" },
+            ce("span", { className: "ft-label" }, `Rules (${rules.length})`),
+            ce("span", { className: "ft-muted" }, "New files found by a scan under these folders get the rule's tags."),
+            ce("button", { className: "ss-btn ss-btn-secondary", disabled: busy || rules.length === 0, onClick: applyAllRules,
+              title: "Re-apply every rule to everything already in its folder" }, "Apply all rules now")
+          ),
+          rules.map((r, i) => ce("div", { key: r.folder_path, className: "ft-rule" },
+            ce("code", { className: "ft-path ft-rule-path", title: r.folder_path,
+              onClick: async () => { const f = await fetchFolderByPath(r.folder_path).catch(() => null); if (f) selectFolder(f); } },
+              r.folder_path),
+            ce("span", { className: "ss-tags-row" },
+              r.tags.map(t => ce("span", { key: t.id, className: "ss-tag-chip ss-tag-existing" }, ce(IconTag), " ", tagLabel(t)))
+            ),
+            ce("span", { className: "ft-muted" }, (r.kinds || ALL_KIND_KEYS).join(", ")),
+            ce("button", { className: "ss-icon-btn", title: "Delete rule", disabled: busy, onClick: () => deleteRule(i) }, ce(IconX))
+          ))
+        )
+      )
+    );
+  }
+
+  // Tab strip shared by both modals; both stay mounted so switching keeps work.
+  function ViewTabs({ view, onSwitch }) {
+    return ce("div", { className: "ft-view-tabs" },
+      [["sanitize", "Filename Sanitizer"], ["folders", "Folder Tags"]].map(([key, label]) =>
+        ce("button", {
+          key, className: `ss-filter-btn ${view === key ? "ss-filter-active" : ""}`,
+          onClick: () => onSwitch(key),
+        }, label)
+      )
+    );
+  }
+
+  function RootModal({ onClose }) {
+    const [view, setView] = useState("sanitize");
+    const [mounted, setMounted] = useState({ sanitize: true });
+    function switchView(v) { setMounted(m => ({ ...m, [v]: true })); setView(v); }
+    const tabs = ce(ViewTabs, { view, onSwitch: switchView });
+    return ce(React.Fragment, null,
+      mounted.sanitize && ce(SanitizeModal, { onClose, hidden: view !== "sanitize", viewTabs: tabs }),
+      mounted.folders  && ce(FolderTagModal, { onClose, hidden: view !== "folders", viewTabs: tabs })
+    );
+  }
+
   // ── Mount / unmount ───────────────────────────────────────────────────────────
 
   let _modalRoot = null;
@@ -853,7 +1349,7 @@
       _modalRoot.id = "ss-modal-root";
       document.body.appendChild(_modalRoot);
     }
-    ReactDOM.render(ce(SanitizeModal, { onClose: closeModal }), _modalRoot);
+    ReactDOM.render(ce(RootModal, { onClose: closeModal }), _modalRoot);
   }
 
   function closeModal() {
@@ -874,7 +1370,7 @@
 
     const btn = document.createElement("button");
     btn.id = "ss-nav-btn";
-    btn.title = "Filename Sanitizer";
+    btn.title = "Filename Sanitizer / Folder Tags";
     btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
     </svg>`;
