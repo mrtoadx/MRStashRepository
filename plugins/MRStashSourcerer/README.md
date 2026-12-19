@@ -18,6 +18,8 @@ A new scene found by a scan gets both automatically: first the tags from matchin
 
 The modal stays open while a task runs (only **Esc**, the ✕ or a click on the backdrop closes it, and none of them work while something is running). Switching tabs keeps each tab's work.
 
+Confirmations (adding or removing tags on a folder, deleting a rule, importing Sanitize's rules) open in an in-page dialog rather than the browser's `confirm()` box, which embedded browsers such as the headset's web view don't show. **Enter** or the confirm button goes ahead; **Esc**, *Cancel* or a click outside cancels. **Tab** stays inside the dialog, and focus goes back where it was when it closes.
+
 ## Install
 
 From the MRStash plugin index (once it's listed there; see *Status*), or by hand: copy this folder (`MRStashSourcerer.yml`, `.py`, `.js`, `.css`, `assets/`) into Stash's `plugins/` directory, then **Settings → Plugins → Reload plugins**. Reload the page, and the wand appears in the navbar. The plugin runs `python3` with only the standard library, so the stock Stash container needs nothing extra.
@@ -71,7 +73,7 @@ python3 -m unittest discover -s tests                         # the Python side
 NODE_PATH=~/dev/cloudcli/node_modules node tests/ui_test.js   # the UI in jsdom (needs jsdom, react, react-dom)
 ```
 
-The Python tests use a fake Stash. They cover the sidecar → scene values, dry runs that write nothing, a preview followed by applying a selection, idempotence, overwrite and tag modes, settings parsing, folder rule matching, and the hook doing both jobs. The UI test fakes GraphQL and the asset files. It covers the navbar button, opening the modal, Preview starting the task and ignoring a stale status, the report rows, the selection and *Apply N selected* sending only those ids, saving options without losing the rules, the folder tree, importing Sanitize's rules, a tab switch keeping state, and Esc. `tests/` is `export-ignore`d, so it isn't shipped in the plugin zip.
+The Python tests use a fake Stash. They cover the sidecar → scene values, dry runs that write nothing, a preview followed by applying a selection, idempotence, overwrite and tag modes, settings parsing, folder rule matching, and the hook doing both jobs. The UI test fakes GraphQL and the asset files. It covers the navbar button, opening the modal, Preview starting the task and ignoring a stale status, the report rows, the selection and *Apply N selected* sending only those ids, saving options without losing the rules, the folder tree, importing Sanitize's rules, the confirm dialog (focus, Tab, Esc cancels without closing the modal, Enter confirms, Cancel and confirm on rule delete, no native dialogs), a tab switch keeping state, and Esc. `tests/` is `export-ignore`d, so it isn't shipped in the plugin zip.
 
 ## Where things came from
 
@@ -85,6 +87,7 @@ The Python tests use a fake Stash. They cover the sidecar → scene values, dry 
 
 ## History
 
+- **2026-12-19 (task #436):** the three `window.confirm()` prompts in Folder Tags became an in-page dialog (2.0.1), since embedded browsers don't show native dialogs.
 - **2026-12-19 (task #384):** became this Stash plugin (2.0.0). The Tampermonkey userscript that used to be here (select text → search Stash, send links to JDownloader) moved to MRStashDocs as `userscripts/mrstash-sourcerer/`, with its tests and docs (install, iOS, rule format). Its history in this repo goes up to `f95af6c`.
 - **2026-12-18 (task #290):** the Firefox extension "Scenes Toolkit" was rewritten as that userscript. The extension is in the history up to `924008e`.
 - **`4498e61` (2026-09-07):** initial import of the Firefox extension.

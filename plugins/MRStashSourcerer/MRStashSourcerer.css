@@ -356,6 +356,35 @@
 @keyframes src-spin { to { transform: rotate(360deg); } }
 
 /* Narrow screens (phones, the headset's browser panel) */
+/* In-page confirm dialog (replaces window.confirm(), which embedded browsers don't show) */
+.src-confirm-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  z-index: 10000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.src-confirm {
+  background: #1c1f24;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  width: 100%;
+  max-width: 440px;
+  padding: 18px 20px 16px;
+  box-shadow: 0 16px 50px rgba(0, 0, 0, 0.6);
+  color: #ccc;
+}
+.src-confirm-title { font-size: 16px; font-weight: 700; color: #e8e8e8; margin: 0 0 10px; }
+.src-confirm-msg { font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.src-confirm-msg p { margin: 0 0 6px; }
+.src-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.src-confirm .src-btn:focus-visible { outline: 2px solid #4fc3f7; outline-offset: 2px; }
+.src-btn-danger { background: #e57373; color: #0d1117; }
+.src-btn-danger:hover:not(:disabled) { background: #ef9a9a; }
+
 @media (max-width: 700px) {
   .src-overlay { padding: 0; }
   .src-modal { height: 100vh; max-height: none; border-radius: 0; }

@@ -1,6 +1,6 @@
 name: MRStashSanitize
 description: Detects tag-like tokens in filenames (_BigAss, #BlowJob, CamelCase, etc.), strips them, renames the file, and adds the corresponding Stash tags. Presents a batch review UI before applying any changes. Its Folder Tags tab tags everything under a library folder and can keep tagging new files added there.
-version: 1.2.0
+version: 1.2.1
 exec:
   - python3
   - "{pluginDir}/MRStashSanitize.py"

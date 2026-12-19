@@ -4,7 +4,7 @@ description: >
   Collection Sync writes next to each file (title, details, date, code, URLs, creator studio,
   tags) with a preview before anything is written. Folder Tags tags everything under a library
   folder and can keep tagging new files added there. Open it with the wand button in the navbar.
-version: 2.0.0
+version: 2.0.1
 exec:
   - python3
   - "{pluginDir}/MRStashSourcerer.py"

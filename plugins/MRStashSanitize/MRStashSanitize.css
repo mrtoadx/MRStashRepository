@@ -869,3 +869,32 @@
 }
 .ft-rule-path { cursor: pointer; flex: 0 1 auto; }
 .ft-rule .ss-icon-btn { margin-left: auto; }
+
+/* In-page confirm dialog (replaces window.confirm(), which embedded browsers don't show) */
+.ss-confirm-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  z-index: 10000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.ss-confirm {
+  background: #1c1f24;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  width: 100%;
+  max-width: 440px;
+  padding: 18px 20px 16px;
+  box-shadow: 0 16px 50px rgba(0, 0, 0, 0.6);
+  color: #ccc;
+}
+.ss-confirm-title { font-size: 16px; font-weight: 700; color: #e8e8e8; margin: 0 0 10px; }
+.ss-confirm-msg { font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.ss-confirm-msg p { margin: 0 0 6px; }
+.ss-confirm-msg .ss-confirm-note { font-size: 12px; color: #777; }
+.ss-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.ss-confirm .ss-btn:focus-visible { outline: 2px solid #4fc3f7; outline-offset: 2px; }
+.ss-btn-danger { background: #e57373; color: #0d1117; }

@@ -138,6 +138,74 @@
     };
   }
 
+  // ── In-page confirm dialog ────────────────────────────────────────────────────
+  // Used instead of window.confirm(): embedded browsers (e.g. the headset's web view)
+  // don't show native dialogs, so confirm() there returns false without asking.
+  // useConfirm() returns [ask, dialog]: render `dialog`, then `await ask(message, opts)`
+  // resolves true (OK / Enter) or false (Cancel / Esc / backdrop click).
+
+  function useConfirm() {
+    const [pending, setPending] = useState(null);
+    const ask = (message, opts) => new Promise(done => setPending({ ...(opts || {}), message, done }));
+    const dialog = pending && ce(ConfirmDialog, {
+      ...pending, onAnswer: ok => { setPending(null); pending.done(ok); },
+    });
+    return [ask, dialog];
+  }
+
+  function ConfirmDialog({ title, message, okLabel, danger, onAnswer }) {
+    const okRef = useRef(null);
+    const cancelRef = useRef(null);
+    const pressRef = useRef(false);
+    const answeredRef = useRef(false);
+    const answer = ok => { if (!answeredRef.current) { answeredRef.current = true; onAnswer(ok); } };
+
+    // Layout effect: focus and key capture are in place before the browser paints the dialog.
+    (React.useLayoutEffect || useEffect)(() => {
+      const prevFocus = document.activeElement;
+      if (okRef.current) okRef.current.focus();
+      // Capture on window so Esc/Enter reach this dialog before the Sourcerer modal's own
+      // Esc handler or Stash's hotkeys; every key stays inside the dialog while it's open.
+      const onKey = e => {
+        e.stopPropagation();
+        if (e.key === "Escape") { e.preventDefault(); answer(false); }
+        else if (e.key === "Enter") { e.preventDefault(); answer(document.activeElement !== cancelRef.current); }
+        else if (e.key === "Tab") {
+          e.preventDefault();
+          const order = [cancelRef.current, okRef.current];
+          const i = order.indexOf(document.activeElement);
+          const next = order[(i + (e.shiftKey ? order.length - 1 : 1) + order.length) % order.length] || okRef.current;
+          next.focus();
+        }
+      };
+      window.addEventListener("keydown", onKey, true);
+      return () => {
+        window.removeEventListener("keydown", onKey, true);
+        if (prevFocus && prevFocus.focus && document.contains(prevFocus)) prevFocus.focus();
+      };
+    }, []);
+
+    const lines = String(message || "").split("\n");
+    const el = ce("div", {
+      className: "src-confirm-overlay",
+      onMouseDown: e => { pressRef.current = e.target === e.currentTarget; },
+      onClick: e => { const out = pressRef.current && e.target === e.currentTarget; pressRef.current = false; if (out) answer(false); },
+    },
+      ce("div", { className: "src-confirm", role: "alertdialog", "aria-modal": "true",
+        "aria-labelledby": "src-confirm-title", "aria-describedby": "src-confirm-msg" },
+        ce("h3", { id: "src-confirm-title", className: "src-confirm-title" }, title || "Are you sure?"),
+        ce("div", { id: "src-confirm-msg", className: "src-confirm-msg" },
+          lines.map((l, i) => ce("p", { key: i, className: i ? "src-muted" : undefined }, l))),
+        ce("div", { className: "src-confirm-actions" },
+          ce("button", { ref: cancelRef, type: "button", className: "src-btn src-btn-secondary src-confirm-cancel",
+            onClick: () => answer(false) }, "Cancel"),
+          ce("button", { ref: okRef, type: "button", className: `src-btn ${danger ? "src-btn-danger" : "src-btn-primary"} src-confirm-ok`,
+            onClick: () => answer(true) }, okLabel || "OK"))
+      )
+    );
+    return ReactDOM.createPortal ? ReactDOM.createPortal(el, document.body) : el;
+  }
+
   // ══ Civitai Info tab ══════════════════════════════════════════════════════════
 
   const CIVITAI_DEFAULTS = {
@@ -560,6 +628,7 @@
     const [message, setMessage]           = useState("");
     const [errorMsg, setErrorMsg]         = useState("");
     const countReqRef = useRef(0);
+    const [askConfirm, confirmDialog] = useConfirm();
 
     useEffect(() => { setBusyFlag("folders", busy); }, [busy]);
 
@@ -637,7 +706,8 @@
       const total = kindKeys.reduce((s, k) => s + ((counts && counts[k]) || 0), 0);
       const verb = mode === "ADD" ? "Add" : "Remove";
       const names = pickedTags.map(t => t.name).join(", ");
-      if (!window.confirm(`${verb} ${names} ${mode === "ADD" ? "to" : "from"} ${total} item(s) under\n${selected.path}?`)) return;
+      if (!await askConfirm(`${verb} ${names} ${mode === "ADD" ? "to" : "from"} ${total} item(s) under\n${selected.path}?`,
+        { title: `${verb} tags?`, okLabel: `${verb} tags`, danger: mode !== "ADD" })) return;
 
       setBusy(true); setMessage(""); setErrorMsg("");
       try {
@@ -660,7 +730,8 @@
 
     async function deleteRule(idx) {
       const r = rules[idx];
-      if (!window.confirm(`Delete the rule for ${r.folder_path}?\n(Tags already applied stay on the files.)`)) return;
+      if (!await askConfirm(`Delete the rule for ${r.folder_path}?\n(Tags already applied stay on the files.)`,
+        { title: "Delete rule?", okLabel: "Delete rule", danger: true })) return;
       const next = rules.filter((_, i) => i !== idx);
       try { await saveRules(next); setRules(next); }
       catch (e) { setErrorMsg("Couldn't save rules: " + e.message); }
@@ -689,8 +760,9 @@
 
     async function importSanitizeRules() {
       const { rules: next, added } = mergeRules(rules, sanitizeRules);
-      if (!window.confirm(`Copy ${plural(sanitizeRules.length, "rule")} from the Filename Sanitizer's Folder Tags into Sourcerer?\n` +
-        "Both plugins apply their own rules on scan; delete them in MRStashSanitize afterwards if you only want one to do it.")) return;
+      if (!await askConfirm(`Copy ${plural(sanitizeRules.length, "rule")} from the Filename Sanitizer's Folder Tags into Sourcerer?\n` +
+        "Both plugins apply their own rules on scan; delete them in MRStashSanitize afterwards if you only want one to do it.",
+        { title: "Import rules from Sanitize?", okLabel: "Import" })) return;
       try {
         await saveRules(next); setRules(next);
         setMessage(added ? `Imported: ${plural(added, "new rule or tag")}.` : "Nothing new to import; all those rules are already here.");
@@ -707,6 +779,7 @@
     const tagListId = "src-tag-options";
 
     return ce("div", { className: "src-tab" },
+      confirmDialog,
       errorMsg && ce("div", { className: "src-error-bar" }, errorMsg),
       message && ce("div", { className: "src-success-bar" }, message),
 

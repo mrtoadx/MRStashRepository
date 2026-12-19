@@ -994,6 +994,74 @@
            allTags.find(t => (t.aliases || []).some(a => a.toLowerCase() === n)) || null;
   }
 
+  // ── In-page confirm dialog ────────────────────────────────────────────────────
+  // Used instead of window.confirm(): embedded browsers (e.g. the headset's web view)
+  // don't show native dialogs, so confirm() there returns false without asking.
+  // useConfirm() returns [ask, dialog]: render `dialog`, then `await ask(message, opts)`
+  // resolves true (OK / Enter) or false (Cancel / Esc / backdrop click).
+
+  function useConfirm() {
+    const [pending, setPending] = useState(null);
+    const ask = (message, opts) => new Promise(done => setPending({ ...(opts || {}), message, done }));
+    const dialog = pending && ce(ConfirmDialog, {
+      ...pending, onAnswer: ok => { setPending(null); pending.done(ok); },
+    });
+    return [ask, dialog];
+  }
+
+  function ConfirmDialog({ title, message, okLabel, danger, onAnswer }) {
+    const okRef = useRef(null);
+    const cancelRef = useRef(null);
+    const pressRef = useRef(false);
+    const answeredRef = useRef(false);
+    const answer = ok => { if (!answeredRef.current) { answeredRef.current = true; onAnswer(ok); } };
+
+    // Layout effect: focus and key capture are in place before the browser paints the dialog.
+    (React.useLayoutEffect || useEffect)(() => {
+      const prevFocus = document.activeElement;
+      if (okRef.current) okRef.current.focus();
+      // Capture on window so Esc/Enter reach this dialog before any other key handler
+      // (e.g. Stash's hotkeys); every key stays inside the dialog while it's open.
+      const onKey = e => {
+        e.stopPropagation();
+        if (e.key === "Escape") { e.preventDefault(); answer(false); }
+        else if (e.key === "Enter") { e.preventDefault(); answer(document.activeElement !== cancelRef.current); }
+        else if (e.key === "Tab") {
+          e.preventDefault();
+          const order = [cancelRef.current, okRef.current];
+          const i = order.indexOf(document.activeElement);
+          const next = order[(i + (e.shiftKey ? order.length - 1 : 1) + order.length) % order.length] || okRef.current;
+          next.focus();
+        }
+      };
+      window.addEventListener("keydown", onKey, true);
+      return () => {
+        window.removeEventListener("keydown", onKey, true);
+        if (prevFocus && prevFocus.focus && document.contains(prevFocus)) prevFocus.focus();
+      };
+    }, []);
+
+    const lines = String(message || "").split("\n");
+    const el = ce("div", {
+      className: "ss-confirm-overlay",
+      onMouseDown: e => { pressRef.current = e.target === e.currentTarget; },
+      onClick: e => { const out = pressRef.current && e.target === e.currentTarget; pressRef.current = false; if (out) answer(false); },
+    },
+      ce("div", { className: "ss-confirm", role: "alertdialog", "aria-modal": "true",
+        "aria-labelledby": "ss-confirm-title", "aria-describedby": "ss-confirm-msg" },
+        ce("h3", { id: "ss-confirm-title", className: "ss-confirm-title" }, title || "Are you sure?"),
+        ce("div", { id: "ss-confirm-msg", className: "ss-confirm-msg" },
+          lines.map((l, i) => ce("p", { key: i, className: i ? "ss-confirm-note" : undefined }, l))),
+        ce("div", { className: "ss-confirm-actions" },
+          ce("button", { ref: cancelRef, type: "button", className: "ss-btn ss-btn-secondary ss-confirm-cancel",
+            onClick: () => answer(false) }, "Cancel"),
+          ce("button", { ref: okRef, type: "button", className: `ss-btn ${danger ? "ss-btn-danger" : "ss-btn-primary"} ss-confirm-ok`,
+            onClick: () => answer(true) }, okLabel || "OK"))
+      )
+    );
+    return ReactDOM.createPortal ? ReactDOM.createPortal(el, document.body) : el;
+  }
+
   function FolderNode({ node, depth, selectedId, onSelect, expanded, onToggle, childrenById }) {
     const isOpen = expanded.has(node.id);
     const children = childrenById[node.id] || node.sub_folders;
@@ -1036,6 +1104,7 @@
     const [errorMsg, setErrorMsg]         = useState("");
     const pressOnBackdropRef = useRef(false);
     const countReqRef        = useRef(0);
+    const [askConfirm, confirmDialog] = useConfirm();
 
     useEffect(() => {
       fetchLibraryRoots().then(r => {
@@ -1114,7 +1183,8 @@
       const total = kindKeys.reduce((s, k) => s + ((counts && counts[k]) || 0), 0);
       const verb = mode === "ADD" ? "Add" : "Remove";
       const names = pickedTags.map(t => t.name).join(", ");
-      if (!window.confirm(`${verb} ${names} ${mode === "ADD" ? "to" : "from"} ${total} item(s) under\n${selected.path}?`)) return;
+      if (!await askConfirm(`${verb} ${names} ${mode === "ADD" ? "to" : "from"} ${total} item(s) under\n${selected.path}?`,
+        { title: `${verb} tags?`, okLabel: `${verb} tags`, danger: mode !== "ADD" })) return;
 
       setBusy(true); setMessage(""); setErrorMsg("");
       try {
@@ -1145,7 +1215,8 @@
 
     async function deleteRule(idx) {
       const r = rules[idx];
-      if (!window.confirm(`Delete the rule for ${r.folder_path}?\n(Tags already applied stay on the files.)`)) return;
+      if (!await askConfirm(`Delete the rule for ${r.folder_path}?\n(Tags already applied stay on the files.)`,
+        { title: "Delete rule?", okLabel: "Delete rule", danger: true })) return;
       const next = rules.filter((_, i) => i !== idx);
       try { await saveRules(next); setRules(next); }
       catch (e) { setErrorMsg("Couldn't save rules: " + e.message); }
@@ -1192,6 +1263,7 @@
         if (pressOnBackdrop && e.target === e.currentTarget && !busy) onClose();
       },
     },
+      confirmDialog,
       ce("div", { className: "ss-modal" },
         ce("div", { className: "ss-modal-header" },
           ce("div", { className: "ss-header-left" },
