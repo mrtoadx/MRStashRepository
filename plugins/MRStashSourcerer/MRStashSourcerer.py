@@ -70,6 +70,7 @@ PLUGIN_ID = "MRStashSourcerer"
 SCHEMA_PREFIX = "civitai-collection-sync/"
 SITE = "https://civitai.com"
 IMAGE_CDN = "https://image.civitai.com/xG1nkqKTMzGDvpLrqFT7WA"
+LINK_TAGS = 40   # at most this many tags per scene get an "open in a new tab" link in the preview
 CREATOR_MODES = ("studio", "performer", "both", "none")
 TAG_MODES = ("all", "existing", "none")
 
@@ -459,6 +460,7 @@ class Applier:
         self.stash, self.opts, self.log = stash, opts, log
         self._tags = None
         self._named = {}           # (kind, lower name) -> id, or a "new:<name>" placeholder in dry runs
+        self._missing = set()      # (kind, lower name) looked up for links and not in Stash
         self.counts = {"updated": 0, "unchanged": 0, "no_sidecar": 0, "failed": 0}
 
     # -- lookups (create when not a dry run)
@@ -505,6 +507,46 @@ class Applier:
         if made:
             notes.append(f"new studio {who['username']!r} ({who['url']})")
         return sid, made, notes
+
+    def existing_id(self, kind, name):
+        """Stash id of the studio/performer called name, or None. Never creates one; asks Stash at
+        most once per name (shares named_id's cache)."""
+        key = (kind, name.lower())
+        hit = self._named.get(key)
+        if hit is not None:
+            return None if str(hit).startswith("new:") else hit
+        if key in self._missing:
+            return None
+        found = self.stash.find_named(kind, name)
+        if found:
+            self._named[key] = found
+        else:
+            self._missing.add(key)
+        return found
+
+    def links(self, scene, side):
+        """What the UI's "open in a new tab" links need (task #591): the creator with the Stash
+        studio/performer named after them and their Civitai profile, and the sidecar's tags (at
+        most LINK_TAGS) with their Stash ids. Ids are None for what isn't in Stash yet."""
+        who = creator(side)
+        out = {"creator": None, "tags": []}
+        if who:
+            name = who["username"].lower()
+            cur = scene.get("studio")
+            studio = cur["id"] if cur and (cur.get("name") or "").lower() == name else None
+            if not studio and self.opts.creator_as in ("studio", "both"):
+                studio = self.existing_id("studio", who["username"])
+            perf = next((p["id"] for p in scene.get("performers") or [] if (p.get("name") or "").lower() == name), None)
+            if not perf and self.opts.creator_as in ("performer", "both"):
+                perf = self.existing_id("performer", who["username"])
+            out["creator"] = {"username": who["username"], "url": who["url"], "studio_id": studio, "performer_id": perf}
+        if self._tags is None:
+            self._tags = self.stash.all_tags()
+        have = {(t.get("name") or "").lower(): t["id"] for t in scene.get("tags") or []}
+        for n in _dedupe(list(side.get("post_tags") or []) + list(side.get("tags") or []))[:LINK_TAGS]:
+            tid = have.get(n.lower()) or self._tags.get(n.lower())
+            out["tags"].append({"name": n, "id": None if tid is None or str(tid).startswith("new:") else str(tid)})
+        return out
 
     # -- one scene
     def plan(self, scene, side):
@@ -581,8 +623,11 @@ class Applier:
         self.counts["updated"] += 1
         verb = "would update" if self.opts.dry_run else "updated"
         self.log.info(f"{verb} scene {scene['id']} {where}: {'; '.join(changes)}")
-        return {"scene_id": str(scene["id"]), "path": where, "title": scene.get("title") or "",
-                "civitai_url": side.get("page_url"), "changes": changes, "diff": diff}
+        entry = {"scene_id": str(scene["id"]), "path": where, "title": scene.get("title") or "",
+                 "civitai_url": side.get("page_url"), "changes": changes, "diff": diff}
+        if self.opts.dry_run:     # only the preview's list shows them; the scan hook shouldn't pay for them
+            entry["links"] = self.links(scene, side)
+        return entry
 
     def summary(self):
         c = self.counts

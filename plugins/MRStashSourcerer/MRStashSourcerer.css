@@ -221,6 +221,7 @@
 }
 .src-row-selected { border-color: rgba(79, 195, 247, 0.3); }
 .src-row-applied { opacity: 0.55; }
+.src-more { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 12px 0 16px; }
 .src-row-check { margin-top: 4px; }
 .src-row-main { flex: 1; min-width: 0; }
 .src-row-head { display: flex; align-items: baseline; gap: 10px; }
@@ -496,3 +497,34 @@
 .src-import-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 0; border-top: 1px solid rgba(255, 255, 255, 0.05); }
 .src-import-row code { word-break: break-all; }
 .src-coverlap { font-weight: 600; }
+
+/* Civitai Info: open the creator and tags in new tabs (task #591) */
+.src-open { margin-top: 6px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.src-open-who, .src-open-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.src-open-who strong { color: #ddd; }
+.src-open-link { display: inline-flex; align-items: center; gap: 3px; color: #4fc3f7; text-decoration: none; }
+.src-open-link:hover { text-decoration: underline; }
+.src-open-tag { padding: 0 6px; border: 1px solid rgba(79, 195, 247, 0.3); border-radius: 10px; }
+.src-open-none { color: #777; padding: 0 6px; border: 1px dashed #444; border-radius: 10px; cursor: default; }
+.src-open-none:hover { text-decoration: none; }
+.src-open-more { background: none; border: none; color: #4fc3f7; font-size: 12px; padding: 0; cursor: pointer; }
+
+/* Stash's own filter lists (task #597): a red item is not "switched off", it EXCLUDES.
+   Green tags must all be on a scene (includes all) unless "(any of)" is picked; a red tag hides
+   every scene that has it. So "A green + B red" means "A and not B", which can show nothing while
+   "A and B" (both green) shows scenes: it isn't a superset. Removing a tag is clicking it again.
+   These rules spell that out in the sidebar and the Edit Filter dialog; nothing else changes.
+   The class names come from Stash's ui (v0.28+ sidebar, checked against v0.32). */
+.excluded-list::before {
+  content: "Hides anything with:";
+  display: block;
+  font-size: 11px;
+  color: #e57373;
+  opacity: 0.85;
+  padding: 2px 0 0 4px;
+}
+.excluded-object-label::before {
+  content: "not ";
+  font-weight: 600;
+  color: #e57373;
+}

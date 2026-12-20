@@ -17,7 +17,8 @@
   const PluginApi = window.PluginApi;
   const React = window.React || PluginApi.React;
   const ReactDOM = window.ReactDOM || PluginApi.ReactDOM;
-  const { useState, useEffect, useRef } = React;
+  const { useState, useEffect, useRef, useMemo, useCallback } = React;
+  const memo = React.memo || (f => f);
   const ce = React.createElement;
 
   const LOG  = (...a) => console.log("[MRStashSourcerer]",  ...a);
@@ -47,29 +48,47 @@
     return d && d.runPluginTask;    // the job id
   }
 
+  // no-store instead of a ?t=<now> cache-buster: a new address per poll left one more cached
+  // response behind every 0.7–10 s for as long as the modal stayed open (task #589).
   async function fetchAssetJSON(filename) {
-    const res = await fetch(`/plugin/${PLUGIN_ID}/assets/${filename}?t=${Date.now()}`);
+    const res = await fetch(`/plugin/${PLUGIN_ID}/assets/${filename}`, { cache: "no-store" });
     if (!res.ok) return null;
     try { return await res.json(); } catch (_) { return null; }
   }
 
   // Polls the status file until the run tagged runId reports done or error.
+  // One request at a time (the next is scheduled after the last one answered, so a slow Stash
+  // doesn't pile up overlapping fetches), and onUpdate only fires when the status actually
+  // changed, so an unchanged status doesn't re-render the whole list every 0.7 s (task #589).
+  // A background browser tab skips its polls (task #591): with links opening Stash in more tabs,
+  // only the tab you're looking at asks for status files.
+  function pageHidden() { return typeof document !== "undefined" && !!document.hidden; }
+
   function pollRun(runId, onUpdate, onDone, onError, maxMs) {
     const start = Date.now();
     let stopped = false;
-    const iv = setInterval(async () => {
+    let timer = null;
+    let last = "";
+    async function tick() {
+      timer = null;
       if (stopped) return;
       if (Date.now() - start > (maxMs || 1_800_000)) {
         stop(); onError("Timed out waiting for the task. It may still be running; see Settings → Logs.");
         return;
       }
+      if (pageHidden()) { timer = setTimeout(tick, 2000); return; }
       const s = await fetchAssetJSON("civitai_status.json").catch(() => null);
-      if (stopped || !s || s.run_id !== runId) return;
-      onUpdate(s);
-      if (s.status === "done") { stop(); onDone(s); }
-      else if (s.status === "error") { stop(); onError(s.message || "Task failed."); }
-    }, 700);
-    function stop() { stopped = true; clearInterval(iv); }
+      if (stopped) return;
+      if (s && s.run_id === runId) {
+        const sig = JSON.stringify(s);
+        if (sig !== last) { last = sig; onUpdate(s); }
+        if (s.status === "done") { stop(); onDone(s); return; }
+        if (s.status === "error") { stop(); onError(s.message || "Task failed."); return; }
+      }
+      timer = setTimeout(tick, 700);
+    }
+    function stop() { stopped = true; if (timer) clearTimeout(timer); timer = null; }
+    timer = setTimeout(tick, 700);
     return stop;
   }
 
@@ -275,26 +294,77 @@
     return ce("div", { className: "src-chips" }, chips);
   }
 
-  function CivitaiRow({ item, selected, onToggle, onApplyOne, busy, applied }) {
+  // ── Open in a new tab (task #591) ─────────────────────────────────────────────
+  // Each row links its creator and tags to Stash's own pages (/studios/<id>/scenes,
+  // /performers/<id>/scenes, /tags/<id>/scenes): real links, so middle-click, Ctrl/Cmd-click and
+  // "Open in new tab" work, and the page's filter state lives in Stash's own URL. A plain click uses
+  // a named target per studio/performer/tag, so clicking the same tag again goes to the tab that
+  // already shows it instead of opening another one. Nothing is fetched until a tab is opened, and
+  // those tabs are ordinary Stash pages: Sourcerer doesn't poll in them (its modal isn't open there).
+  const TAGS_SHOWN = 12;   // per row before "+N more"; the report holds at most 40 (LINK_TAGS)
+  function tabName(kind, id) { return `mrstash-${kind}-${id}`; }
+  function stashLink(kind, id, label, title) {
+    return ce("a", { key: kind + id, className: `src-open-link src-open-${kind}`, href: `/${kind}s/${encodeURIComponent(id)}/scenes`,
+      target: tabName(kind, id), title }, label);
+  }
+
+  const RowLinks = memo(function RowLinks({ links }) {
+    const [all, setAll] = useState(false);
+    if (!links) return null;
+    const c = links.creator;
+    const tags = links.tags || NO_ROWS;
+    const drawn = all ? tags : tags.slice(0, TAGS_SHOWN);
+    return ce("div", { className: "src-open" },
+      c && ce("div", { className: "src-open-who" },
+        ce("span", { className: "src-muted" }, "By "), ce("strong", null, c.username), " ",
+        c.studio_id && stashLink("studio", c.studio_id, "their scenes", `Scenes of the studio ${c.username} in a new tab`),
+        c.performer_id && stashLink("performer", c.performer_id, c.studio_id ? "as performer" : "their scenes",
+          `Scenes with the performer ${c.username} in a new tab`),
+        !c.studio_id && !c.performer_id && ce("span", { className: "src-muted", title: "No studio or performer by this name in Stash yet; apply, then preview again" }, "not in Stash yet"),
+        c.url && ce("a", { className: "src-open-link src-open-civitai", href: `${c.url}/videos`, target: "_blank", rel: "noreferrer",
+          title: `${c.username}'s videos on Civitai, in a new tab` }, ce(IconLink), " videos on Civitai")),
+      tags.length > 0 && ce("div", { className: "src-open-tags" },
+        ce("span", { className: "src-muted" }, "Open tag: "),
+        drawn.map(t => t.id
+          ? stashLink("tag", t.id, t.name, `Scenes tagged ${t.name}, in a new tab`)
+          : ce("span", { key: "n:" + t.name, className: "src-open-link src-open-none", title: "Not a Stash tag yet" }, t.name)),
+        tags.length > drawn.length && ce("button", { type: "button", className: "src-open-more", onClick: () => setAll(true) },
+          `+${tags.length - drawn.length} more`))
+    );
+  });
+
+  // Rows are drawn ROW_PAGE at a time ("Show more"): a preview of a whole library can list
+  // thousands of scenes, each with a handful of chips, and drawing them all made every keystroke
+  // in the filter and every progress update slow (task #589).
+  const ROW_PAGE = 200;
+  const NO_ROWS = [];
+
+  // memo + stable onToggle/onApplyOne: a row only re-renders when its own item, selection,
+  // applied mark or the busy flag changes, not on every status poll or selection elsewhere.
+  const CivitaiRow = memo(function CivitaiRow({ item, selected, onToggle, onApplyOne, busy, applied }) {
     return ce("div", { className: `src-row ${selected ? "src-row-selected" : ""} ${applied ? "src-row-applied" : ""}` },
       ce("input", { type: "checkbox", className: "src-row-check", checked: selected, disabled: busy || applied,
         onChange: () => onToggle(item.scene_id) }),
       ce("div", { className: "src-row-main" },
         ce("div", { className: "src-row-head" },
-          ce("a", { className: "src-row-title", href: `/scenes/${item.scene_id}`, target: "_blank", rel: "noreferrer",
+          ce("a", { className: "src-row-title", href: `/scenes/${item.scene_id}`, target: tabName("scene", item.scene_id),
             title: "Open the scene in a new tab" }, item.title || basename(item.path)),
           item.civitai_url && ce("a", { className: "src-row-link", href: item.civitai_url, target: "_blank", rel: "noreferrer" },
             ce(IconLink), " Civitai")
         ),
         ce("div", { className: "src-row-path", title: item.path }, item.path),
-        ce(DiffChips, { diff: item.diff || {} })
+        ce(DiffChips, { diff: item.diff || {} }),
+        ce(RowLinks, { links: item.links })
       ),
       applied
         ? ce("span", { className: "src-applied" }, ce(IconCheck), " Applied")
         : ce("button", { className: "src-btn src-btn-secondary src-btn-sm", disabled: busy, onClick: () => onApplyOne(item.scene_id),
             title: "Apply just this scene" }, "Apply")
     );
-  }
+  });
+
+  // Lower-cased text the filter box searches, worked out once per report rather than per keystroke.
+  function rowHaystack(p) { return `${p.title} ${p.path} ${(p.changes || []).join(" ")}`.toLowerCase(); }
 
   function CivitaiTab({ busyRef, setBusyFlag }) {
     const [opts, setOpts]           = useState(null);
@@ -308,8 +378,10 @@
     const [search, setSearch]       = useState("");
     const [message, setMessage]     = useState("");
     const [errorMsg, setErrorMsg]   = useState("");
+    const [limit, setLimit]         = useState(ROW_PAGE);
     const stopRef = useRef(null);
     const startedRef = useRef(false);
+    const aliveRef = useRef(true);
 
     const busy = phase !== "idle";
     useEffect(() => { setBusyFlag("civitai", busy); }, [busy]);
@@ -320,7 +392,7 @@
       fetchAssetJSON("civitai_report.json").then(r => {
         if (r && !startedRef.current) loadReport(r);
       }).catch(() => {});
-      return () => { if (stopRef.current) stopRef.current(); };
+      return () => { aliveRef.current = false; if (stopRef.current) stopRef.current(); stopRef.current = null; };
     }, []);
 
     function loadReport(r) {
@@ -348,6 +420,8 @@
         return;
       }
       if (stopRef.current) stopRef.current();
+      // Closed while the task was being started: don't leave a poll running with nothing to show it.
+      if (!aliveRef.current) return;
       stopRef.current = pollRun(runId, setStatus,
         async s => { await onDone(s); setStatus(null); setPhase("idle"); },
         err => { setErrorMsg(err); setStatus(null); setPhase("idle"); });
@@ -402,9 +476,17 @@
       catch (e) { setErrorMsg("Couldn't save the options: " + e.message); }
     }
 
-    const pending = (report && report.pending) || [];
+    const applyRef = useRef(apply);
+    applyRef.current = apply;
+    const onToggle = useCallback(id => setSelected(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; }), []);
+    const onApplyOne = useCallback(id => applyRef.current([id]), []);
+
+    const pending = (report && report.pending) || NO_ROWS;
     const q = search.trim().toLowerCase();
-    const shown = q ? pending.filter(p => `${p.title} ${p.path} ${(p.changes || []).join(" ")}`.toLowerCase().includes(q)) : pending;
+    const haystacks = useMemo(() => pending.map(rowHaystack), [pending]);
+    const shown = useMemo(() => q ? pending.filter((p, i) => haystacks[i].includes(q)) : pending, [pending, haystacks, q]);
+    useEffect(() => { setLimit(ROW_PAGE); }, [pending, q]);
+    const drawn = shown.length > limit ? shown.slice(0, limit) : shown;
     const selectable = shown.filter(p => !applied.has(p.scene_id));
     const allShownSelected = selectable.length > 0 && selectable.every(p => selected.has(p.scene_id));
     const selCount = pending.filter(p => selected.has(p.scene_id) && !applied.has(p.scene_id)).length;
@@ -460,11 +542,14 @@
             value: search, onChange: e => setSearch(e.target.value) })
         ),
         ce("div", { className: "src-list" },
-          shown.map(item => ce(CivitaiRow, {
+          drawn.map(item => ce(CivitaiRow, {
             key: item.scene_id, item, busy, applied: applied.has(item.scene_id), selected: selected.has(item.scene_id),
-            onToggle: id => setSelected(prev => { const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id); return n; }),
-            onApplyOne: id => apply([id]),
-          }))
+            onToggle, onApplyOne,
+          })),
+          shown.length > drawn.length && ce("div", { className: "src-more" },
+            ce("span", { className: "src-muted" }, `Showing ${drawn.length} of ${shown.length}${q ? " matching" : ""}.`), " ",
+            ce("button", { type: "button", className: "src-btn src-btn-secondary src-btn-sm src-more-btn",
+              onClick: () => setLimit(l => l + ROW_PAGE) }, `Show ${Math.min(ROW_PAGE, shown.length - drawn.length)} more`))
         ),
         ce("div", { className: "src-footer" },
           ce("span", { className: "src-muted" }, `${selCount} of ${pending.length} selected`),
@@ -1283,17 +1368,33 @@
       catch (e) { setErrorMsg("Couldn't load the plugin settings: " + e.message); }
     }
 
-    async function poll() {
-      const [v, s, j] = await Promise.all([
-        fetchAssetJSON(SYNC_VIEW_FILE).catch(() => null),
-        fetchAssetJSON(SYNC_STATUS_FILE).catch(() => null),
-        fetchJobs(),
-      ]);
-      if (!aliveRef.current) return { v, j };
-      if (v) setView(v);
-      setStatus(s);
-      setJobs(j);
-      return { v, j };
+    // One poll at a time (a slow Stash must not stack them up), and state is only replaced when the
+    // answer changed, so an idle tab doesn't re-render every collection card every few seconds (task #589).
+    const pollingRef = useRef(null);
+    const seenRef = useRef({});
+    const setChanged = (k, val, set) => {
+      const sig = JSON.stringify(val === undefined ? null : val);
+      if (seenRef.current[k] !== sig) { seenRef.current[k] = sig; set(val); }
+    };
+    const [, setMinute] = useState(0);
+    function poll() {
+      const p = (async () => {
+        const [v, s, j] = await Promise.all([
+          fetchAssetJSON(SYNC_VIEW_FILE).catch(() => null),
+          fetchAssetJSON(SYNC_STATUS_FILE).catch(() => null),
+          fetchJobs(),
+        ]);
+        if (aliveRef.current) {
+          if (v) setChanged("view", v, setView);
+          setChanged("status", s, setStatus);
+          setChanged("jobs", j, setJobs);
+          // "Last heard from 3 min ago" and the stalled check depend on the clock: redraw once a minute.
+          setChanged("minute", Math.floor(Date.now() / 60000), setMinute);
+        }
+        return { v, j };
+      })().finally(() => { if (pollingRef.current === p) pollingRef.current = null; });
+      pollingRef.current = p;
+      return p;
     }
 
     useEffect(() => {
@@ -1314,8 +1415,11 @@
     const liveRun = !!st.live && !!status && status.status === "running";
     useEffect(() => {
       if (!active) return undefined;
-      const iv = setInterval(poll, st.live || Object.keys(work).length ? 4000 : 10000);
-      return () => clearInterval(iv);
+      const iv = setInterval(() => { if (!pollingRef.current && !pageHidden()) poll(); }, st.live || Object.keys(work).length ? 4000 : 10000);
+      // Back in the foreground: catch up straight away rather than at the next tick.
+      const onVis = () => { if (!pageHidden() && !pollingRef.current) poll(); };
+      document.addEventListener("visibilitychange", onVis);
+      return () => { clearInterval(iv); document.removeEventListener("visibilitychange", onVis); };
     }, [active, !!st.live, Object.keys(work).length]);
 
     const alive = () => aliveRef.current;
