@@ -795,6 +795,25 @@ def count_files(folder):
     return n
 
 
+def folder_counts(folder):
+    """(media files, media files with a Civitai .json sidecar) in a collection's folder; the files
+    counted are count_files'."""
+    media, names = [], set()
+    try:
+        with os.scandir(folder) as it:
+            for e in it:
+                name = e.name
+                if name.startswith(".") or not e.is_file(follow_symlinks=False):
+                    continue
+                names.add(name)
+                if not name.endswith((".part", ".json", ".tmp")):
+                    media.append(name)
+    except OSError:
+        return 0, 0
+    meta = sum(1 for m in media if os.path.basename(sidecar_path(m)) in names)
+    return len(media), meta
+
+
 def empty_state():
     return {"version": 1, "collections": {}, "round": None, "next_round_at": 0,
             "loop": {"wanted": False}, "pending_scan": [], "pending_info": []}
@@ -2081,7 +2100,7 @@ def write_view(store, s, assets_dir, now):
     out = []
     for c in s.collections:
         cs = st["collections"].get(c["id"]) or {}
-        on_disk = count_files(c["folder"])
+        on_disk, with_metadata = folder_counts(c["folder"])
         total = cs.get("remote_total")
         prog = (rnd or {}).get("progress", {}).get(c["id"]) if rnd else None
         out.append({
@@ -2089,6 +2108,7 @@ def write_view(store, s, assets_dir, now):
             "max_files": c.get("max_files"),
             "url": f"{SITE}/collections/{c['id']}",
             "total": total, "on_disk": on_disk, "left": max(total - on_disk, 0) if isinstance(total, int) else None,
+            "with_metadata": with_metadata,
             "total_downloaded": cs.get("total_downloaded") or 0,
             "running": bool(cs.get("running")) and bool(rnd),
             "backoff_level": cs.get("backoff_level") or 0, "backoff_until": cs.get("backoff_until"),

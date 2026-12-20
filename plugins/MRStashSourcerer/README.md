@@ -211,7 +211,7 @@ This relies on Stash's job descriptions reading `Running plugin task: <task name
 | Sync Civitai collections once | `collections_sync_once` | one round; `collection` = just that one, now, ignoring backoff |
 | Stop Civitai sync | `collections_stop` | ends the loop and the round in progress |
 | List my Civitai collections | `collections_list` | writes `assets/civitai_collections.json` |
-| Civitai sync status | `collections_status` | refreshes `assets/civitai_sync.json` (files on disk, files left) |
+| Civitai sync status | `collections_status` | refreshes `assets/civitai_sync.json` (files on disk, files left, files with metadata) |
 | Add Civitai collection | `collections_add` | `collection`, `folder`, `enabled`, `max_files`; adding one that's there changes its folder, on/off or limit |
 | Remove Civitai collection | `collections_remove` | `collection`; stops syncing it, its files stay |
 | Re-check Civitai collection | `collections_recheck` | `collection`; forgets what was downloaded, so the next run looks at every item again (deleted files come back) |
@@ -224,7 +224,7 @@ Every mode accepts `run_id`, which is echoed in the status file, so a UI can tel
 | File | What |
 |---|---|
 | `civitai_sync_status.json` | the running task: `status` (`running`, `done`, `error`), `message`, `progress`, `run_id`, `current` (collection, checked / total, new, skipped) |
-| `civitai_sync.json` | every configured collection: folder, on/off, its own `max_files`, `total` (collection size), `on_disk`, `left`, `backoff_level` / `backoff_until` / `backing_off`, `last_result` (`ok`, `capped`, `rate_limited`, `error`), `last_error`, last run's counts; plus the loop (`wanted`, `alive`, `state`), `next_round_at`, the round in progress and the pacing settings |
+| `civitai_sync.json` | every configured collection: folder, on/off, its own `max_files`, `total` (collection size), `on_disk`, `left`, `with_metadata` (files on disk with a Civitai `.json` sidecar), `backoff_level` / `backoff_until` / `backing_off`, `last_result` (`ok`, `capped`, `rate_limited`, `error`), `last_error`, last run's counts; plus the loop (`wanted`, `alive`, `state`), `next_round_at`, the round in progress and the pacing settings |
 | `civitai_import.json` | the last import or preview from Civitai Collection Sync: per collection its Docker and Stash folders, archive entries, files recognised on disk, `action` (`added`, `merged`, `kept`, `skipped`, `error`) and a note |
 | `civitai_lookup.json` | the last *Look up Civitai metadata*: candidates, counts (`written`, `filled`, `not_found`, `failed`, `left`), why it stopped, and per file the scene, path, Civitai id and result |
 | `civitai_collections.json` | the account's collections from the last *List*: id, name, type, private or public, `syncable` (with a reason if not), whether it's set up and where, a suggested folder |
@@ -325,6 +325,7 @@ The Python tests use a fake Stash. They cover the sidecar → scene values, dry 
 
 ## History
 
+- **2026-12-20:** `with_metadata` in `civitai_sync.json` (2.6.1): per collection, how many of the files on disk have a Civitai `.json` metadata sidecar, so MR Stash iOS can show it next to the download progress (task #641).
 - **2026-12-20:** file browser for the Move over panel (2.6.0). **Browse…** opens the filesystem Stash sees, files included, and only enables **Use this folder** on a folder holding Civitai Collection Sync's `state.json`. It shows that folder's collections, guesses the `/media` path mapping from the library folders and previews at once. **Choose library folder** sets the mapping from the library tree. Backed by a new read-only plugin operation, `mode: browse` (`runPluginOperation`, no job in the task queue). Tested live against the demo Stash.
 - **2026-12-20 (task #597):** why a creator's scenes with tag A showed nothing but A + B showed some (2.5.1): a red tag in Stash's filter excludes, it isn't switched off, so "A, not B" can be empty when "A and B" isn't. Stash's backend is AND for green tags and never widens. The stylesheet now labels red filter items "not" with *Hides anything with:* above them. Tests: a CSS check in `ui_test.js` and `tests/test_tag_filter_semantics.py` against a throwaway Stash. See [Tag filters on those pages](#tag-filters-on-those-pages-green-red-and-any-of).
 - **2026-12-20 (task #591):** open the creator and tags in new tabs (2.5.0). Each Civitai Info preview row links the creator (their studio or performer's scenes in Stash, their videos on Civitai) and up to 40 tags (each tag's scene list), as real links with one named tab per creator/tag/scene; the preview report gains `links`. Status polls pause while the page is in the background. See [Opening the creator and tags in new tabs](#opening-the-creator-and-tags-in-new-tabs).
