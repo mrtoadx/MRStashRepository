@@ -501,6 +501,18 @@ class Civitai:
     def generation_data(self, iid):
         return self.trpc("image.getGenerationData", {"id": int(iid)})
 
+    def image(self, iid):
+        """One image by id (gallery-dl's CivitaiTrpcAPI.image); NotFound if Civitai doesn't have it."""
+        try:
+            res = self.trpc("image.get", {"id": int(iid)})
+        except CivitaiError as exc:
+            if exc.status == 404:
+                raise NotFound(f"image {iid} isn't on Civitai (or isn't visible to this key)", 404) from None
+            raise
+        if not isinstance(res, dict) or not isinstance(res.get("id"), int):
+            raise NotFound(f"image {iid} isn't on Civitai (or isn't visible to this key)", 404)
+        return res
+
 
 # ---------------------------------------------------------------- media URLs
 
@@ -1926,6 +1938,59 @@ def task_import(stash, raw_settings, plugin_id, state_dir, args, assets_dir, clo
 
 
 # ---------------------------------------------------------------- the view the UI reads
+
+# ---------------------------------------------------------------- metadata look-up (task #567)
+
+LOOKUP_FILE = "civitai_lookup.json"
+
+
+def image_id_of(path):
+    """The Civitai image id a media file's name starts with (`48213380.mp4`, `48213380_name.png`), or None.
+    JSON sidecars, partial downloads and hidden files have none."""
+    name = os.path.basename(str(path or ""))
+    if not name or name.startswith(".") or name.endswith((".part", ".json", ".tmp")):
+        return None
+    m = ID_NAME.match(name)
+    return m.group(1) if m else None
+
+
+def _soft(fn, *args):
+    """A metadata call whose 4xx (e.g. generation data hidden for this image) just means "none"."""
+    try:
+        return fn(*args)
+    except RateLimited:
+        raise
+    except CivitaiError as exc:
+        if exc.status and 400 <= exc.status < 500:
+            return None
+        raise
+
+
+def lookup_sidecar(api, media_path, iid, workflows=True, now=None):
+    """Ask Civitai about one image id and write the same sidecar the sync writes next to media_path.
+    Up to four API calls (image.get, tag.getVotableTags, image.getGenerationData, post.get), paced by
+    the client. Raises NotFound, RateLimited or CivitaiError; OSError if the folder isn't writable."""
+    img = api.image(iid)
+    tags = _soft(api.votable_tags, img["id"])
+    gen = None
+    if img.get("hasMeta") is not False and img.get("hideMeta") is not True:
+        gen = _soft(api.generation_data, img["id"])
+    post = _soft(api.post, img["postId"]) if img.get("postId") else None
+    kw = {"file": img, "user": img.get("user")}
+    try:
+        kw["url"] = media_urls(dict(img))[0][0]
+    except CivitaiError:
+        pass
+    info = NOT_CHECKED
+    if workflows:
+        try:
+            info = save_workflows(media_path, gen)
+        except OSError:
+            info = None
+    side = sidecar_path(media_path)
+    write_json_atomic(side, build_sidecar(kw, os.path.basename(media_path), tags, gen, post, info, now=now))
+    return side
+
 
 def write_view(store, s, assets_dir, now):
     """assets/civitai_sync.json: every configured collection with its size, files on disk, files

@@ -34,6 +34,8 @@ Plugin modes (`args.mode`):
     civitai_preview         dry run over the library -> assets/civitai_report.json
     civitai_apply           apply to `args.scene_ids` ("all" or comma-separated ids)
     folder_rules_apply      re-apply every folder tag rule to what's already in its folder
+    civitai_lookup          scenes named after a Civitai image id without a sidecar: query Civitai,
+                            write the sidecar, fill the scene (`scene_ids`, `max`, `dry_run`)
     collections_list        the Civitai account's collections -> assets/civitai_collections.json
     collections_add         set up `collection` (id or link) to sync into `folder`
     collections_remove      stop syncing `collection` (its files stay)
@@ -862,6 +864,112 @@ def civitai_apply(stash, settings, scene_ids_arg, log):
     return msg
 
 
+LOOKUP_MAX_DEFAULT = 100
+LOOKUP_STOP_AFTER_ERRORS = 3
+
+
+def lookup_candidates(stash, scene_ids_arg, path_filters):
+    """[(scene id, media path, Civitai image id)] for scenes whose file is named after a Civitai image id
+    and has no Civitai sidecar yet. scene_ids_arg: "all"/"" for the library (under path_filters), or ids."""
+    arg = str(scene_ids_arg or "all").strip()
+    if arg == "all":
+        scenes = stash.scene_ids(path_filters)
+    else:
+        scenes = []
+        for sid in (i.strip() for i in arg.split(",") if i.strip()):
+            sc = stash.scene(sid)
+            if sc:
+                scenes.append((sc["id"], [f["path"] for f in sc.get("files") or []]))
+    out = []
+    for sid, paths in scenes:
+        if find_sidecar(paths, PathMap()):
+            continue
+        for path in paths:
+            iid = civitai_sync.image_id_of(path)
+            if iid and os.path.isfile(path):
+                out.append((str(sid), path, iid))
+                break
+    return out
+
+
+def civitai_lookup(stash, settings, args, log, api=None):
+    """Look up on Civitai the scenes whose file is named after a Civitai image id but has no sidecar:
+    write the sidecar (the same one the sync writes) and fill the scene from it. Paced like the sync
+    (civitai_sync_api_sleep between calls), at most `max` (default 100) per run, stops on a 429.
+    dry_run=true only counts the candidates. Writes assets/civitai_lookup.json."""
+    s = civitai_sync.SyncSettings(settings)
+    key = s.key
+    dry = _bool(args.get("dry_run"))
+    try:
+        limit = int(args.get("max") or settings.get("civitai_lookup_max") or LOOKUP_MAX_DEFAULT)
+    except (TypeError, ValueError):
+        limit = LOOKUP_MAX_DEFAULT
+    write_status("running", "Looking for files named after a Civitai id without a sidecar…", 1)
+    flt = path_filters_from_settings(settings)
+    cands = lookup_candidates(stash, args.get("scene_ids"), flt)
+    todo = cands[:limit] if limit > 0 else cands
+    report = {"generated_at": int(time.time()), "dry_run": dry, "candidates": len(cands),
+              "limit": limit, "items": [], "counts": {}}
+    counts = {"written": 0, "filled": 0, "not_found": 0, "failed": 0, "left": len(cands) - len(todo)}
+    if dry or not todo:
+        report["items"] = [{"scene_id": sid, "path": p, "image_id": iid, "result": "pending"}
+                           for sid, p, iid in cands[:500]]
+        report["counts"] = counts
+        write_asset(civitai_sync.LOOKUP_FILE, report)
+        msg = (f"{len(cands)} scene{'s' * (len(cands) != 1)} named after a Civitai id without a sidecar"
+               + (f"; a run looks up {len(todo)}" if dry and len(todo) < len(cands) else "") + ".")
+        write_status("done", msg, 100)
+        return msg
+    if not key:
+        log.warning("no Civitai API key saved: only public, safe-for-work images can be looked up")
+    api = api or civitai_sync.Civitai(key, s.site, api_sleep=s.api_sleep, sleep_429=s.sleep_429)
+    applier = Applier(stash, options_from_settings(settings), log)
+    stopped, errors_in_row = "", 0
+    for n, (sid, path, iid) in enumerate(todo, 1):
+        item = {"scene_id": sid, "path": path, "image_id": iid}
+        write_status("running", f"Looking up {n}/{len(todo)} on Civitai…", 1 + int((n - 1) / len(todo) * 98))
+        try:
+            civitai_sync.lookup_sidecar(api, path, iid, workflows=s.workflows)
+            counts["written"] += 1
+            errors_in_row = 0
+            entry, _ = run_one(applier, sid, PathMap())
+            counts["filled"] += bool(entry)
+            item["result"] = "filled" if entry else "written"
+        except civitai_sync.NotFound:
+            counts["not_found"] += 1
+            item["result"] = "not_found"
+        except civitai_sync.RateLimited as exc:
+            item.update(result="rate_limited", error=civitai_sync.redact(str(exc), key))
+            stopped = "Civitai rate-limited the look-ups; run it again later"
+        except (civitai_sync.CivitaiError, OSError, StashError) as exc:
+            counts["failed"] += 1
+            errors_in_row += 1
+            item.update(result="error", error=civitai_sync.redact(str(exc), key))
+            log.warning(f"scene {sid}: {item['error']}")
+            if isinstance(exc, civitai_sync.CivitaiError) and exc.status in (401, 403):
+                stopped = item["error"]
+            elif errors_in_row >= LOOKUP_STOP_AFTER_ERRORS:
+                stopped = f"stopped after {errors_in_row} errors in a row: {item['error']}"
+        report["items"].append(item)
+        log.progress(n / len(todo))
+        if stopped:
+            counts["left"] += len(todo) - n + (item["result"] == "rate_limited")
+            break
+    report["counts"] = counts
+    report["stopped"] = stopped or None
+    write_asset(civitai_sync.LOOKUP_FILE, report)
+    msg = (f"Wrote {counts['written']} sidecar{'s' * (counts['written'] != 1)} and filled {counts['filled']} "
+           f"scene{'s' * (counts['filled'] != 1)}"
+           + (f"; {counts['not_found']} not on Civitai" if counts["not_found"] else "")
+           + (f"; {counts['failed']} failed" if counts["failed"] else "")
+           + (f"; {counts['left']} left for the next run" if counts["left"] else "") + "."
+           + (f" {stopped}." if stopped else ""))
+    msg = civitai_sync.redact(msg, key)
+    write_status("error" if stopped and not counts["written"] else "done", msg, 100)
+    log.info(msg)
+    return msg
+
+
 def folder_rules_apply(stash, settings, log):
     rules = parse_rules(settings)
     if not rules:
@@ -992,6 +1100,8 @@ def plugin_main(raw):
             return {"output": civitai_apply(stash, settings, args.get("scene_ids"), log)}
         if mode == "folder_rules_apply":
             return {"output": folder_rules_apply(stash, settings, log)}
+        if mode == "civitai_lookup":
+            return {"output": civitai_lookup(stash, settings, args, log)}
         if mode in SYNC_MODES:
             return {"output": civitai_sync.redact(collections_task(stash, settings, mode, args, log),
                                                   _sync_key(settings))}
@@ -999,7 +1109,7 @@ def plugin_main(raw):
     except Exception as exc:          # Stash shows "error" in the task list
         msg = civitai_sync.redact(str(exc), _sync_key(settings))
         log.error(f"{exc.__class__.__name__}: {msg}")
-        if mode in ("civitai_preview", "civitai_apply"):
+        if mode in ("civitai_preview", "civitai_apply", "civitai_lookup"):
             try:
                 write_status("error", msg, 100)
             except OSError:

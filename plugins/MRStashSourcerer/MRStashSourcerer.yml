@@ -6,7 +6,7 @@ description: >
   tags) with a preview before anything is written. Folder Tags tags everything under a library
   folder and can keep tagging new files added there. Collections sets up and watches the Civitai
   collection sync (API key, collections, folders, progress, pacing). Open it with the wand button in the navbar.
-version: 2.3.0
+version: 2.4.0
 exec:
   - python3
   - "{pluginDir}/MRStashSourcerer.py"
@@ -20,6 +20,14 @@ tasks:
     description: Writes the changes from the last preview (all of them; the modal can apply a selection).
     defaultArgs:
       mode: civitai_apply
+      scene_ids: all
+  - name: Look up Civitai metadata
+    description: >
+      For scenes whose file is named after a Civitai image id (48213380.mp4) but has no .json sidecar:
+      asks Civitai for the image's metadata, writes the sidecar and fills the scene. Paced like the sync,
+      at most civitai_lookup_max (100) per run; stops on a 429.
+    defaultArgs:
+      mode: civitai_lookup
       scene_ids: all
   - name: Apply Folder Tag Rules
     description: Re-applies every saved folder tag rule to everything already in its folder.
@@ -127,6 +135,10 @@ settings:
     displayName: "Civitai sync: API key"
     description: "From civitai.com: avatar, Account settings, API Keys. Anyone who can open this Stash's settings can read it."
     type: STRING
+  civitai_lookup_max:
+    displayName: "Civitai: max look-ups per run"
+    description: "Look up Civitai metadata: at most this many files per run (default 100; 0 = no cap). Each costs up to four API calls."
+    type: NUMBER
   civitai_sync_collections:
     displayName: "Civitai sync: collections (JSON)"
     description: >

@@ -123,6 +123,7 @@
   const IconFolder  = () => svg(12, 2, ce("path", { d: "M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" }));
   const IconLink    = () => svg(12, 2, ce("path", { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }), ce("path", { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }));
   const IconGear    = () => svg(14, 2, ce("circle", { cx: 12, cy: 12, r: 3 }), ce("path", { d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" }));
+  const IconCloud   = () => svg(14, 2, ce("path", { d: "M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z" }));
   const IconSpinner = () => ce("div", { className: "src-spinner" });
   const WAND_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <path d="M15 4V2"/><path d="M15 16v-2"/><path d="M8 9h2"/><path d="M20 9h2"/><path d="M17.8 11.8 19 13"/>
@@ -365,6 +366,17 @@
       });
     }
 
+    // Task #567: files named after a Civitai id but without a sidecar get one from Civitai (and their scene filled).
+    async function lookup() {
+      setErrorMsg(""); setMessage("");
+      setPhase("looking");
+      try { if (dirty) await saveOptions(); }
+      catch (e) { setPhase("idle"); setErrorMsg("Couldn't save the options: " + e.message); return; }
+      await startRun("Look up Civitai metadata", { scene_ids: "all" }, async s => {
+        setMessage((s.message || "Look-up finished.") + " Preview again to see the rest.");
+      });
+    }
+
     async function apply(ids) {
       if (ids.length === 0) return;
       if (dirty) {
@@ -402,6 +414,9 @@
       ce("div", { className: "src-bar" },
         ce("button", { className: "src-btn src-btn-primary", disabled: busy || !opts, onClick: preview },
           phase === "previewing" ? ce(IconSpinner) : ce(IconScan), " ", report ? "Preview again" : "Preview"),
+        ce("button", { className: "src-btn src-btn-secondary", disabled: busy || !opts, onClick: lookup,
+            title: "For files named after a Civitai image id (48213380.mp4) without a .json sidecar: ask Civitai, write the sidecar and fill the scene. Uses the Civitai API key from the Collections tab; paced, at most 100 per run." },
+          phase === "looking" ? ce(IconSpinner) : ce(IconCloud), " Look up on Civitai"),
         ce("button", { className: `src-btn src-btn-secondary ${showOpts ? "src-btn-on" : ""}`, onClick: () => setShowOpts(!showOpts) },
           ce(IconGear), " Options", dirty ? " •" : ""),
         status

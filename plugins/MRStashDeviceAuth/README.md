@@ -190,7 +190,9 @@ built-in VideoPlayer without a third-party plugin (AVPro Video, HISPlayer).
 | GET | `/plugins` | Bearer token | MRStash plugins the headset can drive (`enabled: false` unless **Plugin tools for headsets** is on) |
 | POST | `/plugins/run` | Bearer token | Start an allowlisted MRStash plugin task `{plugin, task, args}` → `{job_id}` |
 | GET | `/plugins/<id>/assets/<file>` | Bearer token | A plugin task's report file (e.g. `audit.json`, `sanitize_report.json`) |
-| POST | `/plugins/sanitize/folder-rules` | Bearer token | Save MRStashSanitize's Folder Tags rules |
+| POST | `/plugins/<id>/folder-rules` | Bearer token | Save the Folder Tags rules of `MRStashSanitize` or `MRStashSourcerer` (`/plugins/sanitize/folder-rules` still works) |
+| GET | `/plugins/MRStashSourcerer/civitai-key` | Bearer token | `{saved}`: whether Sourcerer has a Civitai API key (never the key) |
+| POST | `/plugins/MRStashSourcerer/civitai-key` | Bearer token | Save Sourcerer's Civitai API key `{key}`, or remove it `{clear: true}` → `{saved}` |
 
 ---
 
@@ -198,7 +200,8 @@ built-in VideoPlayer without a third-party plugin (AVPro Video, HISPlayer).
 
 The MR Stash button in the headset's Stash Browser opens tools for the other
 MRStash plugins: Filename Sanitizer (MRStashSanitize, with its Folder Tags),
-VR Tagger (MRStashVRTagger), Duplicate Manager and Transcode. The headset
+VR Tagger (MRStashVRTagger), Duplicate Manager, Transcode and Sourcerer
+(MRStashSourcerer; the phone apps use it). The headset
 doesn't do the work itself. It asks the sidecar to start the plugin's own task
 (`runPluginTask`) and reads the report the task writes to the plugin's
 `assets/` folder, as the plugin's page in Stash does. Install the plugins in
@@ -217,6 +220,38 @@ for headsets** in Stash. While it is on:
   `bulkGalleryUpdate` from paired devices (`PLUGIN_TOOL_MUTATIONS`). The
   plugins' own UIs use these to create tags and tag everything under a folder.
 - Applying the Filename Sanitizer renames and moves files on disk.
+- **Sourcerer (MRStashSourcerer 2.4.0+, sidecar 0.12.0):** Civitai Info
+  (preview/apply), its Folder Tags rules, *Look up Civitai metadata* and the
+  Civitai collection sync (list the account's collections, add/remove/re-check
+  one with its folder and limit, sync once, start/stop the keeps-running sync,
+  status) are allowlisted with their report files. *Import from Civitai
+  Collection Sync* is not: it reads arbitrary server paths, so it stays in
+  Sourcerer's window in Stash. A collection's folder must be inside a Stash
+  library folder; Sourcerer refuses any other.
+- **The Civitai API key is write-only for devices.** The phone apps save it with
+  `POST /plugins/MRStashSourcerer/civitai-key` (merged into Sourcerer's
+  settings) and only ever get `{saved: true|false}` back. The sidecar doesn't log
+  it. Every `/graphql` answer has secret plugin settings (`SECRET_PLUGIN_SETTINGS`,
+  for now Sourcerer's `civitai_api_key`) replaced by `********`, so a paired
+  device reading `configuration { plugins }` sees only that a key is set. Anyone
+  logged in to Stash's own web UI can still read it there (Sourcerer's README
+  says so).
+
+---
+
+## Tests
+
+```
+pip install flask requests pyyaml     # or run them in python:3.12-slim
+python3 -m unittest discover -s tests
+```
+
+`tests/test_sourcerer_tools.py` fakes Stash and covers the Sourcerer allowlist
+(sync tasks run, the import and unknown arguments are refused, which report files
+can be read), Sourcerer's folder rules, the Civitai key endpoint (saved/cleared and
+merged with the other settings, never echoed, junk refused, needs a token and
+plugin tools) and the masking of the key in `/graphql` answers (aliases, an empty
+key, other answers passed through byte for byte).
 
 ---
 

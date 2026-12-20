@@ -1,5 +1,12 @@
 /**
- * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.11.1
+ * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.12.0
+ *
+ * Changelog v0.12.0
+ * -----------------
+ * - Sidecar only: MRStashSourcerer in the plugin tools (Civitai Info, Folder
+ *   Tags rules, metadata look-up, collection sync) and a write-only endpoint for
+ *   its Civitai API key, so the phone apps can set it; /graphql answers mask the
+ *   key. No change in this window.
  *
  * Changelog v0.11.1
  * -----------------

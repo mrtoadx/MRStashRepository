@@ -1,9 +1,22 @@
 #!/usr/bin/env python3
 """
-MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.11.0
+MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.12.0
 
 Flask HTTP server that runs inside the Stash Docker container on port 9997
 (configurable). Stash executes this via the plugin task system.
+
+Changelog v0.12.0
+-----------------
+- MRStashSourcerer in the plugin tools (task #567): its Civitai Info, Folder Tags
+  rules, "Look up Civitai metadata" and Civitai collection sync tasks are
+  allowlisted (PLUGIN_TOOLS), with its report files. POST
+  /plugins/<id>/folder-rules saves MRStashSanitize's or MRStashSourcerer's rules
+  (/plugins/sanitize/folder-rules still works).
+- Sourcerer's Civitai API key can be set from the phone apps through GET/POST
+  /plugins/MRStashSourcerer/civitai-key, which only ever answers {saved}. The
+  /graphql proxy masks secret plugin settings (SECRET_PLUGIN_SETTINGS:
+  civitai_api_key) in every answer, so `configuration { plugins }` no longer hands
+  the key to paired devices.
 
 Changelog v0.11.0
 -----------------
@@ -97,7 +110,11 @@ Endpoints
     POST /plugins/run               {plugin, task, args:{…}} → {job_id}. Allowlisted tasks and argument
                                     keys only (PLUGIN_TOOLS); progress via findJob on /graphql
     GET  /plugins/<id>/assets/<f>   A plugin task's report file (allowlisted names), e.g. audit.json
-    POST /plugins/sanitize/folder-rules  {rules:[…]} MRStashSanitize Folder Tags rules (merged into its settings)
+    POST /plugins/<id>/folder-rules {rules:[…]} Folder Tags rules of MRStashSanitize (also at the v0.9 path
+                                    /plugins/sanitize/folder-rules) or MRStashSourcerer (merged into its settings)
+    GET  /plugins/MRStashSourcerer/civitai-key   {saved} whether Sourcerer has a Civitai API key
+    POST /plugins/MRStashSourcerer/civitai-key   {key} save it / {clear:true} remove it → {saved}.
+                                    Write-only: the key never goes back to a device
     GET  /library/storage           Used/free space per library drive → {enabled, drives:[{label,
                                     paths, total, used, free, error}], updated_at, error}.
                                     enabled=false (no drives) unless the share_storage setting is on.
@@ -2262,10 +2279,40 @@ PLUGIN_TOOLS = {
                    "Transcode Scene": ("scene_id", "crf", "target_codec", "source_codec", "container")},
         "assets": re.compile(r"^(probe|dryrun|transcode|progress)_\d+\.json$"),
     },
+    # MRStashSourcerer 2.4.0+ (task #567): Civitai Info, its Folder Tags rules, the metadata look-up and the
+    # Civitai collection sync. Not "Import from Civitai Collection Sync" (it reads arbitrary server paths;
+    # that stays in Stash's own UI). The Civitai API key has its own write-only endpoint below.
+    "MRStashSourcerer": {
+        "label":  "Sourcerer",
+        "tasks":  {"Preview Civitai Info": ("run_id",),
+                   "Apply Civitai Info": ("scene_ids", "run_id"),
+                   "Apply Folder Tag Rules": ("run_id",),
+                   "Look up Civitai metadata": ("scene_ids", "max", "dry_run", "run_id"),
+                   "List my Civitai collections": ("run_id",),
+                   "Civitai sync status": ("run_id",),
+                   "Add Civitai collection": ("collection", "folder", "enabled", "max_files", "run_id"),
+                   "Remove Civitai collection": ("collection", "run_id"),
+                   "Re-check Civitai collection": ("collection", "run_id"),
+                   "Sync Civitai collections once": ("collection", "run_id"),
+                   "Sync Civitai collections (keeps running)": ("run_id",),
+                   "Stop Civitai sync": ("run_id",)},
+        # The files Sourcerer's own modal reads; none holds the key (its state files aren't listed).
+        "assets": re.compile(r"^civitai_(status|report|lookup|collections|sync|sync_status)\.json$"),
+    },
 }
 PLUGIN_TOOL_FORCED_ARGS = {("MRStashTranscode", "Transcode Scene"): {"copy_to_new": "true"}}
 PLUGIN_ARG_MAX_LEN      = 100_000       # scene_ids of a large Apply
-FOLDER_RULES_SETTING    = "folder_tag_rules"   # MRStashSanitize's Folder Tags rules
+FOLDER_RULES_SETTING    = "folder_tag_rules"   # MRStashSanitize's and MRStashSourcerer's Folder Tags rules
+# Plugins whose folder_tag_rules a device may save (same rule format); "sanitize" is the v0.9 path.
+FOLDER_RULES_PLUGINS    = {"sanitize": "MRStashSanitize", "MRStashSanitize": "MRStashSanitize",
+                           "MRStashSourcerer": "MRStashSourcerer"}
+# Plugin settings that are secrets: devices may set them through their own endpoint, but never read them.
+# /graphql answers have them replaced by SECRET_MASK (or "" when unset), so `configuration { plugins }`
+# only tells a device whether one is saved.
+SECRET_PLUGIN_SETTINGS  = {"MRStashSourcerer": ("civitai_api_key",)}
+SECRET_MASK             = "********"
+CIVITAI_KEY_SETTING     = "civitai_api_key"
+CIVITAI_KEY_RE          = re.compile(r"^[\x21-\x7e]{8,256}$")   # printable ASCII, no spaces
 FOLDER_RULE_KINDS       = ("scenes", "images", "galleries")
 FOLDER_RULES_MAX        = 500
 
@@ -2423,42 +2470,126 @@ def _parse_folder_rules(raw):
     return out
 
 
-@app.post("/plugins/sanitize/folder-rules")
-def plugin_tools_folder_rules():
+def _merge_plugin_settings(pid: str, patch: dict) -> None:
+    """Merge `patch` into a plugin's settings (None deletes a key). configurePlugin replaces the whole
+    map, so the current one is read and kept. Raises RuntimeError on a GraphQL error."""
+    cfg = _stash_gql("query { configuration { plugins } }", {}, timeout=10)
+    err = _gql_errors(cfg)
+    if err:
+        raise RuntimeError(err)
+    current = dict((((cfg.get("data") or {}).get("configuration") or {}).get("plugins") or {}).get(pid) or {})
+    for k, v in patch.items():
+        if v is None:
+            current.pop(k, None)
+        else:
+            current[k] = v
+    payload = _stash_gql("mutation C($id: ID!, $input: Map!) { configurePlugin(plugin_id: $id, input: $input) }",
+                         {"id": pid, "input": current}, timeout=10)
+    err = _gql_errors(payload)
+    if err:
+        raise RuntimeError(err)
+
+
+@app.post("/plugins/<plugin_id>/folder-rules")
+def plugin_tools_folder_rules(plugin_id: str):
     """
-    Save MRStashSanitize's Folder Tags rules (its folder_tag_rules setting), which its
-    hook uses to tag new files under a folder. Body: {rules: [...]} (the whole list).
-    configurePlugin replaces a plugin's whole settings map, so the other settings are
-    read and kept. Devices can't call configurePlugin themselves.
+    Save a plugin's Folder Tags rules (its folder_tag_rules setting), which its hook uses to
+    tag new files under a folder: MRStashSanitize (also at the v0.9 path /plugins/sanitize/folder-rules)
+    or MRStashSourcerer. Body: {rules: [...]} (the whole list). The plugin's other settings are
+    kept. Devices can't call configurePlugin themselves.
     """
     token_id, name = _device_or_401()
     if token_id is None:
         return name
     if not _setting("plugin_tools"):
         return _plugin_tools_off()
+    pid = FOLDER_RULES_PLUGINS.get(plugin_id)
+    if pid is None:
+        return jsonify({"error": f"Not a plugin with folder tag rules: {plugin_id}"}), 400
     body = request.get_json(silent=True) or {}
     try:
         rules = _parse_folder_rules(body.get("rules"))
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
-    pid = "MRStashSanitize"
     try:
-        cfg = _stash_gql("query { configuration { plugins } }", {}, timeout=10)
-        err = _gql_errors(cfg)
-        if err:
-            raise RuntimeError(err)
-        current = dict((((cfg.get("data") or {}).get("configuration") or {}).get("plugins") or {}).get(pid) or {})
-        current[FOLDER_RULES_SETTING] = json.dumps(rules)
-        payload = _stash_gql("mutation C($id: ID!, $input: Map!) { configurePlugin(plugin_id: $id, input: $input) }",
-                             {"id": pid, "input": current}, timeout=10)
-        err = _gql_errors(payload)
-        if err:
-            raise RuntimeError(err)
+        _merge_plugin_settings(pid, {FOLDER_RULES_SETTING: json.dumps(rules)})
     except Exception as exc:
-        log.warning("Saving folder tag rules from '%s' failed: %s", name, exc)
+        log.warning("Saving %s folder tag rules from '%s' failed: %s", pid, name, exc)
         return jsonify({"error": f"Could not save the rules: {exc}"}), 502
-    log.info("Device '%s' saved %d folder tag rule(s)", name, len(rules))
+    log.info("Device '%s' saved %d %s folder tag rule(s)", name, len(rules), pid)
     return jsonify({"rules": rules})
+
+
+def _civitai_key_saved() -> bool:
+    cfg = _stash_gql("query { configuration { plugins } }", {}, timeout=10)
+    err = _gql_errors(cfg)
+    if err:
+        raise RuntimeError(err)
+    plugin = (((cfg.get("data") or {}).get("configuration") or {}).get("plugins") or {}).get("MRStashSourcerer") or {}
+    return bool(str(plugin.get(CIVITAI_KEY_SETTING) or "").strip())
+
+
+@app.route("/plugins/MRStashSourcerer/civitai-key", methods=["GET", "POST"])
+def plugin_tools_civitai_key():
+    """
+    MRStashSourcerer's Civitai API key, write-only for devices (task #567).
+    GET → {saved: bool}. POST {key: "..."} saves it, POST {clear: true} (or an empty key) removes it;
+    both answer {saved: bool}. The key is never sent back to a device, never logged, and the
+    plugin's other settings are kept.
+    """
+    token_id, name = _device_or_401()
+    if token_id is None:
+        return name
+    if not _setting("plugin_tools"):
+        return _plugin_tools_off()
+    if request.method == "GET":
+        try:
+            return jsonify({"saved": _civitai_key_saved()})
+        except Exception as exc:
+            return jsonify({"error": f"Could not reach Stash: {exc}"}), 502
+    body = request.get_json(silent=True) or {}
+    key = body.get("key")
+    clear = body.get("clear") is True or (isinstance(key, str) and not key.strip())
+    if not clear:
+        key = key.strip() if isinstance(key, str) else ""
+        if not CIVITAI_KEY_RE.match(key):
+            return jsonify({"error": "That doesn't look like a Civitai API key (8-256 characters, no spaces)."}), 400
+    try:
+        _merge_plugin_settings("MRStashSourcerer", {CIVITAI_KEY_SETTING: "" if clear else key})
+    except Exception as exc:
+        log.warning("Saving the Civitai API key from '%s' failed: %s", name, exc.__class__.__name__)
+        return jsonify({"error": "Could not save the key in Stash."}), 502
+    log.info("Device '%s' %s the Sourcerer Civitai API key", name, "cleared" if clear else "saved")
+    return jsonify({"saved": not clear})
+
+
+def _mask_secrets(node):
+    """Replace SECRET_PLUGIN_SETTINGS values anywhere in a GraphQL answer (whatever aliases were used)."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            keys = SECRET_PLUGIN_SETTINGS.get(k)
+            if keys and isinstance(v, dict):
+                for sk in keys:
+                    if sk in v:
+                        v[sk] = SECRET_MASK if str(v[sk] or "").strip() else ""
+            _mask_secrets(v)
+    elif isinstance(node, list):
+        for v in node:
+            _mask_secrets(v)
+    return node
+
+
+def _redact_plugin_secrets(content: bytes) -> bytes:
+    """A /graphql answer with plugin secrets masked. Only answers that mention a secret setting's
+    name are parsed; anything that mentions one and can't be parsed is withheld."""
+    names = {sk.encode() for keys in SECRET_PLUGIN_SETTINGS.values() for sk in keys}
+    if not any(n in content for n in names):
+        return content
+    try:
+        data = json.loads(content)
+    except ValueError:
+        return json.dumps({"errors": [{"message": "Answer withheld: it held a plugin secret."}]}).encode()
+    return json.dumps(_mask_secrets(data)).encode()
 
 
 # ── Settings (admin-secret gated) ────────────────────────────────────────────
@@ -2607,7 +2738,7 @@ def graphql_proxy():
                         STASH_CONFIG_PATH, bool(_read_stash_api_key()))
             return jsonify({"error": "Stash rejected the sidecar's API key. "
                                      "Check the API key in Stash Settings > Security."}), 502
-        return (resp.content, resp.status_code, {"Content-Type": "application/json"})
+        return (_redact_plugin_secrets(resp.content), resp.status_code, {"Content-Type": "application/json"})
     except requests.exceptions.ConnectionError:
         return jsonify({"error": "Could not reach Stash GraphQL endpoint"}), 502
     except requests.exceptions.Timeout:
