@@ -16,6 +16,11 @@ that plugin's own window, exactly as its icon used to.
 The logo shows the sum of the entries' badges. Plugins that aren't installed simply aren't
 listed. Remove MRStashHub and every plugin goes back to its own navbar icon.
 
+On a phone held upright (narrower than 576px) Stash moves its navbar to the bottom of the
+screen; the menu then opens upwards from the logo. Elsewhere it opens below it. Either way it
+is capped to the room on that side and scrolls if it has more entries than fit (since 1.0.1;
+1.0.0 always opened downwards, off the bottom of a phone screen).
+
 ## Install
 
 Add the MRStash source index (`https://mrtoadx.github.io/MRStashRepository/main/index.yml`)
@@ -85,5 +90,19 @@ NODE_PATH=~/dev/cloudcli/node_modules node tests/hub_test.js
 Needs jsdom, react and react-dom 17/18. It checks the registry and menu (order, badges, status
 dots, keyboard, outside click, navbar rebuilds, the Sourcerer adapter), then loads the real
 plugins from the sibling checkouts (`../MRStashSanitize/MRStashSanitize.js` and so on) with the
-hub absent, loaded first, loaded last and loaded after the plugins drew their icons. Every line
+hub absent, loaded first, loaded last and loaded after the plugins drew their icons. It also
+checks where the menu opens: below a top navbar, above Stash's bottom navbar on phones. Every line
 should print PASS. `tests/` is left out of the plugin zip.
+
+jsdom has no layout, so placement there runs on stubbed rects. `tests/browser_test.js` checks it
+in headless Chromium against a running Stash with the hub installed (a throwaway `stash-demo:local`
+container; steps in the file's header):
+
+```bash
+NODE_PATH=<dir with playwright-core>/node_modules node tests/browser_test.js http://localhost:29999
+```
+
+It opens the menu at 390x844 and 320x480 (portrait phones, navbar at the bottom: menu above the
+logo), 844x390 (landscape phone) and 1280x800 (desktop), both below. It checks that the whole menu
+is on screen and that the last entry can be reached. 1.0.0 fails the phone sizes because its menu
+starts below the bottom of the screen.

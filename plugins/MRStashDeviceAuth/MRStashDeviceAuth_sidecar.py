@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
 """
-MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.9.0
+MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.11.0
 
 Flask HTTP server that runs inside the Stash Docker container on port 9997
 (configurable). Stash executes this via the plugin task system.
+
+Changelog v0.11.0
+-----------------
+- Approve pairing requests from a paired app (the iPhone app, task #438): an
+  admin turns on "Can approve pairings" for a device in Stash (POST
+  /devices/approver, can_approve in pairing.json, off by default). That device
+  may then GET /approvals (long-poll with since/wait) and POST
+  /approvals/approve or /approvals/deny. Devices it approves record
+  approved_by. Pending requests now carry requested_at, ip and user_agent.
 
 Changelog v0.9.0
 ----------------
@@ -72,6 +81,13 @@ Endpoints
                                     (title, details, date, code, studio, performers, groups,
                                     tags; new names are created on approval). See _parse_edit.
     POST /actions/cancel            Withdraw this device's pending request {id}
+    GET  /approvals[?since=&wait=]  Pending pairing requests for a device with can_approve →
+                                    {allowed, device_name, seq, pending:[{code, device_name,
+                                    expires_in, requested_at, ip, user_agent}]}. allowed=false
+                                    (empty list) without the flag. With since equal to the current
+                                    seq it waits up to `wait` (≤25) seconds for a change.
+    POST /approvals/approve         {code} approve a pairing request (403 without can_approve)
+    POST /approvals/deny            {code} deny a pairing request (403 without can_approve)
     POST /duplicates/exclude-tag    Find or create the _DuplicateExclude tag → {id, name}
     POST /favorites/tag             Find or create the Favorite tag → {id, name}
     POST /display-mode/tag          Find or create one VR format tag {name} (VR180, VR180TB, …) → {id, name}
@@ -98,7 +114,8 @@ Endpoints
                                     (delete_file only applies to requests that didn't set it)
     GET  /logs?n=<lines>            Tail sidecar.log
     GET  /pending                   List pending pairing codes
-    GET  /devices                   List paired devices
+    GET  /devices                   List paired devices (with can_approve, approved_by)
+    POST /devices/approver          {token_id, can_approve} let a device approve pairing requests
     POST /pair/approve              Approve a pairing code
     POST /pair/deny                 Deny a pairing code
     POST /revoke                    Revoke a device token
@@ -281,12 +298,17 @@ PLUGIN_TOOL_MUTATIONS = {
 # ---------------------------------------------------------------------------
 # In-memory state
 # ---------------------------------------------------------------------------
-pending_codes:  dict = {}   # code  -> {device_name, expires_at}
+pending_codes:  dict = {}   # code  -> {device_name, expires_at, requested_at, ip, user_agent}
 approved_codes: dict = {}   # code  -> {token, device_name, approved_at}
-devices:        dict = {}   # token -> {device_name, paired_at, last_seen}
+devices:        dict = {}   # token -> {device_name, paired_at, last_seen, can_approve?, approved_by?}
 actions:        dict = {}   # action_id -> action record (see /actions/request)
 settings:       dict = {}   # SETTINGS_DEFAULTS keys -> values (settings.json)
 state_lock = threading.Lock()
+# Bumped (under state_lock) whenever a pairing request appears or is resolved,
+# so /approvals long-polls wake at once (task #438).
+pairing_seq = 0
+pairing_changed = threading.Condition(state_lock)
+APPROVALS_MAX_WAIT = 25             # seconds a /approvals long-poll may hold
 
 ADMIN_SECRET: str = ""  # set in main()
 
@@ -1310,7 +1332,14 @@ def pair():
 
     with state_lock:
         _purge_expired_codes()
-        pending_codes[code] = {"device_name": device_name, "expires_at": expires_at}
+        pending_codes[code] = {
+            "device_name":  device_name,
+            "expires_at":   expires_at,
+            "requested_at": _now_iso(),
+            "ip":           request.remote_addr or "",
+            "user_agent":   (request.headers.get("User-Agent") or "")[:200],
+        }
+        _pairing_changed()
 
     log.info("Pairing code %s issued for device '%s'", code, device_name)
     return jsonify({"code": code, "expires_in": CODE_TTL_SECONDS})
@@ -1340,25 +1369,30 @@ def pair_status():
 
 # ── Admin: pairing approval ──────────────────────────────────────────────────
 
-@app.post("/pair/approve")
-@require_admin
-def approve():
-    code = _get_code_from_request()
+def _pairing_changed() -> None:
+    """Wake /approvals long-polls. Caller holds state_lock."""
+    global pairing_seq
+    pairing_seq += 1
+    pairing_changed.notify_all()
+
+
+def _approve_code(code: str, approved_by=None):
+    """Approve a pending code: issue the device token. Returns the device name,
+    or None for an unknown/expired code. approved_by names the paired device that
+    approved it (None = an admin in Stash)."""
+    token = str(uuid.uuid4())
     with state_lock:
         _purge_expired_codes()
         entry = pending_codes.pop(code, None)
-
-    if entry is None:
-        return jsonify({"error": "Invalid or expired code"}), 400
-
-    token = str(uuid.uuid4())
-    record = {
-        "device_name": entry["device_name"],
-        "paired_at":   datetime.now(timezone.utc).isoformat(),
-        "last_seen":   None,
-    }
-
-    with state_lock:
+        if entry is None:
+            return None
+        record = {
+            "device_name": entry["device_name"],
+            "paired_at":   datetime.now(timezone.utc).isoformat(),
+            "last_seen":   None,
+        }
+        if approved_by:
+            record["approved_by"] = approved_by
         approved_codes[code] = {
             "token":       token,
             "device_name": entry["device_name"],
@@ -1366,11 +1400,54 @@ def approve():
         }
         devices[token] = record
         _save_devices()
+        _pairing_changed()
+    log.info("Device '%s' approved%s — token %s…", entry["device_name"],
+             f" by '{approved_by}'" if approved_by else "", token[:8])
+    return entry["device_name"], token
 
-    log.info("Device '%s' approved — token %s…", entry["device_name"], token[:8])
+
+def _deny_code(code: str) -> bool:
+    """Deny a code (the headset's /pair/status answers denied). Returns whether it was pending."""
+    with state_lock:
+        was_pending = pending_codes.pop(code, None) is not None
+        approved_codes[code] = {
+            "token":       None,
+            "device_name": "",
+            "approved_at": time.time(),
+            "denied":      True,
+        }
+        _pairing_changed()
+    return was_pending
+
+
+def _pending_list() -> list:
+    """Pending pairing requests, soonest to expire last. Caller holds state_lock."""
+    _purge_expired_codes()
+    now = time.time()
+    return [
+        {
+            "code":         code,
+            "device_name":  info["device_name"],
+            "expires_in":   max(0, int(info["expires_at"] - now)),
+            "requested_at": info.get("requested_at"),
+            "ip":           info.get("ip", ""),
+            "user_agent":   info.get("user_agent", ""),
+        }
+        for code, info in sorted(pending_codes.items(), key=lambda kv: -kv[1]["expires_at"])
+    ]
+
+
+@app.post("/pair/approve")
+@require_admin
+def approve():
+    code = _get_code_from_request()
+    result = _approve_code(code)
+    if result is None:
+        return jsonify({"error": "Invalid or expired code"}), 400
+    name, token = result
     return jsonify({
         "status":      "approved",
-        "device_name": entry["device_name"],
+        "device_name": name,
         "token_hint":  token[:8],
     })
 
@@ -1379,15 +1456,90 @@ def approve():
 @require_admin
 def deny():
     code = _get_code_from_request()
-    with state_lock:
-        pending_codes.pop(code, None)
-        approved_codes[code] = {
-            "token":       None,
-            "device_name": "",
-            "approved_at": time.time(),
-            "denied":      True,
-        }
+    _deny_code(code)
     log.info("Pairing code %s denied", code)
+    return jsonify({"status": "denied"})
+
+
+# ── Pairing approval from a paired app (device-token gated, task #438) ───────
+#
+# A paired device whose "Can approve pairings" switch is on in Stash (the
+# can_approve flag, off by default and only an admin can set it) may list
+# pending pairing requests and approve or deny them, as the iPhone app does
+# from its notification. Without the flag it only learns that it isn't allowed.
+
+def _approver():
+    """(token, name, allowed, None) for a valid device token, else (None, None, False, 401 response)."""
+    token_id, name = _device_or_401()
+    if token_id is None:
+        return None, None, False, name
+    with state_lock:
+        allowed = bool(devices.get(token_id, {}).get("can_approve"))
+    return token_id, name, allowed, None
+
+
+def _approvals_off():
+    return jsonify({"error": "This device may not approve pairing requests. Turn on \"Can approve pairings\" "
+                             "for it in Stash: Device Auth → Devices.", "allowed": False}), 403
+
+
+@app.get("/approvals")
+def approvals_list():
+    """?since=<seq>&wait=<s>: with since equal to the current seq, wait up to
+    APPROVALS_MAX_WAIT seconds for a request to appear or be resolved first."""
+    token_id, name, allowed, err = _approver()
+    if err:
+        return err
+    if not allowed:
+        with state_lock:
+            return jsonify({"allowed": False, "device_name": name, "seq": pairing_seq, "pending": []})
+    try:
+        wait = min(max(0.0, float(request.args.get("wait", 0))), APPROVALS_MAX_WAIT)
+    except (TypeError, ValueError):
+        wait = 0.0
+    since = request.args.get("since")
+    with state_lock:
+        if since is not None and wait > 0:
+            deadline = time.time() + wait
+            while str(pairing_seq) == since:
+                left = deadline - time.time()
+                if left <= 0:
+                    break
+                pairing_changed.wait(timeout=left)
+            # The flag may have been switched off, or the device revoked, while waiting.
+            dev = devices.get(token_id)
+            if dev is None:
+                return jsonify({"error": "Invalid or missing device token."}), 401
+            if not dev.get("can_approve"):
+                return jsonify({"allowed": False, "device_name": name, "seq": pairing_seq, "pending": []})
+        return jsonify({"allowed": True, "device_name": name, "seq": pairing_seq, "pending": _pending_list()})
+
+
+@app.post("/approvals/approve")
+def approvals_approve():
+    token_id, name, allowed, err = _approver()
+    if err:
+        return err
+    if not allowed:
+        return _approvals_off()
+    code = _get_code_from_request()
+    result = _approve_code(code, approved_by=name)
+    if result is None:
+        return jsonify({"error": "That pairing request has expired or was already handled."}), 404
+    return jsonify({"status": "approved", "device_name": result[0]})
+
+
+@app.post("/approvals/deny")
+def approvals_deny():
+    token_id, name, allowed, err = _approver()
+    if err:
+        return err
+    if not allowed:
+        return _approvals_off()
+    code = _get_code_from_request()
+    if not _deny_code(code):
+        return jsonify({"error": "That pairing request has expired or was already handled."}), 404
+    log.info("Pairing code %s denied by '%s'", code, name)
     return jsonify({"status": "denied"})
 
 
@@ -1423,26 +1575,42 @@ def list_devices():
                 "last_seen":   v["last_seen"],
                 "token_hint":  k[:8] + "…",
                 "token_id":    k,
+                "can_approve": bool(v.get("can_approve")),
+                "approved_by": v.get("approved_by"),
             }
             for k, v in devices.items()
         ]
     return jsonify(result)
 
 
+@app.post("/devices/approver")
+@require_admin
+def set_device_approver():
+    """{token_id, can_approve}: let a paired device approve pairing requests (task #438)."""
+    body = request.get_json(silent=True) or {}
+    token_id = body.get("token_id", "")
+    allowed = body.get("can_approve")
+    if not isinstance(allowed, bool):
+        return jsonify({"error": "can_approve must be true or false"}), 400
+    with state_lock:
+        if token_id not in devices:
+            return jsonify({"error": "Unknown device"}), 404
+        if allowed:
+            devices[token_id]["can_approve"] = True
+        else:
+            devices[token_id].pop("can_approve", None)
+        _save_devices()
+        name = devices[token_id]["device_name"]
+        _pairing_changed()   # a waiting /approvals poll answers with the new state
+    log.info("Device '%s' %s approve pairing requests", name, "may" if allowed else "may no longer")
+    return jsonify({"status": "ok", "can_approve": allowed})
+
+
 @app.get("/pending")
 @require_admin
 def list_pending():
     with state_lock:
-        _purge_expired_codes()
-        result = [
-            {
-                "code":        code,
-                "device_name": info["device_name"],
-                "expires_in":  max(0, int(info["expires_at"] - time.time())),
-            }
-            for code, info in pending_codes.items()
-        ]
-    return jsonify(result)
+        return jsonify(_pending_list())
 
 
 @app.post("/revoke")
@@ -1455,6 +1623,7 @@ def revoke():
             return jsonify({"error": "Unknown device"}), 404
         name = devices.pop(token_id)["device_name"]
         _save_devices()
+        _pairing_changed()   # a revoked device's waiting /approvals poll answers 401
     log.info("Device '%s' revoked.", name)
     return jsonify({"status": "revoked", "device_name": name})
 

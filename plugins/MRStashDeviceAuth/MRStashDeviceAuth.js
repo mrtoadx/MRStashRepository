@@ -1,5 +1,21 @@
 /**
- * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.10.1
+ * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.11.1
+ *
+ * Changelog v0.11.1
+ * -----------------
+ * - The window fits a phone screen (Stash opened from MR Stash for iPhone to
+ *   approve a code): cards wrap so the code and the Approve / Deny / Revoke
+ *   buttons drop onto their own line instead of being pushed out of the window
+ *   (on a 320px screen Deny was cut off), tabs wrap, tighter padding below 576px.
+ *   The MRStash menu showing no entries on phones was MRStashHub 1.0.0,
+ *   which opened the menu below Stash's bottom navbar; fixed in MRStashHub 1.0.1.
+ *
+ * Changelog v0.11.0
+ * -----------------
+ * - Devices tab: a "Can approve pairings" switch per paired device (off by
+ *   default). With it on, that device (the iPhone app) may approve or deny
+ *   pairing requests itself, after a notification. Devices approved that way
+ *   say who approved them; pending requests show when and from where.
  *
  * Changelog v0.10.1
  * -----------------
@@ -400,6 +416,7 @@
             border-radius: 10px;
             width: min(720px, 94vw);
             max-height: 88vh;
+            max-height: 88dvh;
             overflow-y: auto;
             color: #d4d4d8;
             font-family: system-ui, -apple-system, sans-serif;
@@ -434,7 +451,7 @@
             padding: 0.75rem 1rem;
             margin-bottom: 0.5rem;
             display: flex; align-items: center; justify-content: space-between;
-            gap: 0.75rem;
+            flex-wrap: wrap; gap: 0.75rem;
         }
         .sda-card-info strong { color: #fff; font-size: 0.9rem; display: block; }
         .sda-card-info small { color: #71717a; font-size: 0.75rem; display: block; margin-top: 0.15rem; }
@@ -445,7 +462,7 @@
             padding: 0.25rem 0.7rem; border-radius: 5px;
             flex-shrink: 0;
         }
-        .sda-actions { display: flex; gap: 0.4rem; flex-shrink: 0; }
+        .sda-actions { display: flex; gap: 0.4rem; flex-shrink: 0; margin-left: auto; }
         .sda-btn {
             border: none; border-radius: 5px;
             padding: 0.4rem 0.85rem; font-size: 0.78rem; font-weight: 600;
@@ -485,7 +502,7 @@
         .sda-dot.starting { background: #facc15; animation: sdaPulse 1s infinite; }
         @keyframes sdaPulse { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
 
-        .sda-tabs { display: flex; gap: 0.25rem; border-bottom: 1px solid #2a2a38; margin-bottom: 0.5rem; }
+        .sda-tabs { display: flex; flex-wrap: wrap; gap: 0.25rem; border-bottom: 1px solid #2a2a38; margin-bottom: 0.5rem; }
         .sda-tab {
             background: transparent; border: none; color: #a1a1aa;
             padding: 0.55rem 0.9rem; font-size: 0.85rem; font-weight: 600;
@@ -508,7 +525,9 @@
         .sda-check.danger { color: #e06c75; }
         .sda-card.selectable { cursor: pointer; justify-content: flex-start; }
         .sda-card.selected { border-color: #7c6af7; background: #15132a; }
-        .sda-card-info { flex: 1; min-width: 0; }
+        /* Grows to fill the row; below 12rem the code and buttons wrap onto
+           the next line instead of being pushed out of the window. */
+        .sda-card-info { flex: 1 1 12rem; min-width: 0; }
         .sda-card-info a { color: #fff; text-decoration: none; }
         .sda-card-info a:hover { text-decoration: underline; }
         .sda-path {
@@ -562,6 +581,15 @@
         .sda-bar div { height: 100%; border-radius: 4px; background: #4ade80; }
         .sda-bar div.warn { background: #fbbf24; }
         .sda-bar div.full { background: #ef4444; }
+
+        /* Phones (Stash opened from MR Stash for iPhone to approve a code). */
+        @media (max-width: 575.98px) {
+            .sda-modal-box { width: 96vw; max-height: 92vh; max-height: 92dvh; padding: 1rem 1rem 1.25rem; }
+            .sda-subtitle { margin-bottom: 1rem; }
+            .sda-tab { padding: 0.5rem 0.6rem; }
+            .sda-card { padding: 0.65rem 0.75rem; }
+            .sda-code { font-size: 1.2rem; letter-spacing: 0.15em; }
+        }
         `;
         document.head.appendChild(style);
     }
@@ -704,6 +732,26 @@
                     method: "POST",
                     body: JSON.stringify({ code }),
                 });
+            } catch (e) { setError(e.message); }
+            refresh();
+        }
+
+        async function setApprover(d, value) {
+            if (value && !(await askConfirm(
+                `Let "${d.device_name}" approve pairing requests?`,
+                ["It will be notified of new pairing requests and can approve them, which gives the new device the same access to your library.",
+                 "Only turn this on for your own phone."],
+                "Turn on", false))) return;
+            setDevs((list) => list.map((x) => x.token_id === d.token_id ? { ...x, can_approve: value } : x));
+            try {
+                const res = await sidecarAdmin("/devices/approver", {
+                    method: "POST",
+                    body: JSON.stringify({ token_id: d.token_id, can_approve: value }),
+                });
+                if (!res.ok) {
+                    const j = await res.json().catch(() => ({}));
+                    setError(j.error || `Saving failed (${res.status}). Is the sidecar up to date?`);
+                }
             } catch (e) { setError(e.message); }
             refresh();
         }
@@ -1093,7 +1141,11 @@
                         ce("div", { key: p.code, className: "sda-card" },
                             ce("div", { className: "sda-card-info" },
                                 ce("strong", null, p.device_name || "Unknown device"),
-                                ce("small", null, `Expires in ${p.expires_in}s`)
+                                ce("small", null,
+                                    `Expires in ${p.expires_in}s` +
+                                    (p.requested_at ? ` · Asked ${new Date(p.requested_at).toLocaleTimeString()}` : "") +
+                                    (p.ip ? ` · From ${p.ip}` : "")
+                                )
                             ),
                             ce("div", { className: "sda-code" }, p.code),
                             ce("div", { className: "sda-actions" },
@@ -1122,7 +1174,15 @@
                                 ce("small", null,
                                     `Paired ${(d.paired_at || "").slice(0, 10)}` +
                                     (d.last_seen ? ` · Last seen ${d.last_seen.slice(0, 16).replace("T", " ")}` : "") +
-                                    ` · Token ${d.token_hint}`
+                                    ` · Token ${d.token_hint}` +
+                                    (d.approved_by ? ` · Approved by ${d.approved_by}` : "")
+                                ),
+                                ce("label", { className: "sda-check", style: { marginTop: "0.35rem" }, title: "Get notified of pairing requests on this device and approve or deny them there (MR Stash for iPhone)." },
+                                    ce("input", {
+                                        type: "checkbox", checked: !!d.can_approve,
+                                        onChange: (e) => setApprover(d, e.target.checked),
+                                    }),
+                                    "Can approve pairings"
                                 )
                             ),
                             ce("div", { className: "sda-actions" },

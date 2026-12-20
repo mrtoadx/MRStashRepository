@@ -26,7 +26,7 @@
   // icon when window.MRStashHub is set; the hub also hides each registered
   // navButtonId with CSS in case the plugin drew its icon before the hub loaded.
 
-  const VERSION = "1.0.0";
+  const VERSION = "1.0.1";
   const LOG = (...a) => console.log("[MRStashHub]", ...a);
   const BTN_ID = "mrs-hub-btn";
   const MENU_ID = "mrs-hub-menu";
@@ -237,13 +237,35 @@
     }
   }
 
+  // Below the logo, or above it when there's more room there: on phones in
+  // portrait (< 576px wide) Stash fixes its navbar to the bottom of the screen,
+  // and a menu opened downwards from there is entirely off-screen. The menu is
+  // capped to the room on the side it opens and scrolls inside that.
+  const GAP = 6;
+  const EDGE = 8;
+
   function position() {
     if (!menu || !btn) return;
     const r = btn.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
     const w = menu.offsetWidth || 280;
-    const left = Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8));
-    menu.style.top = `${Math.round(r.bottom + 6)}px`;
+    const left = Math.max(EDGE, Math.min(r.right - w, vw - w - EDGE));
+    const below = vh - r.bottom - GAP - EDGE;
+    const above = r.top - GAP - EDGE;
+    menu.style.maxHeight = "";
+    const h = menu.scrollHeight || menu.offsetHeight || 0;
+    const up = h > below && above > below;
+    menu.style.maxHeight = `${Math.max(0, Math.floor(up ? above : below))}px`;
+    if (up) {
+      menu.style.top = "auto";
+      menu.style.bottom = `${Math.round(vh - r.top + GAP)}px`;
+    } else {
+      menu.style.top = `${Math.round(r.bottom + GAP)}px`;
+      menu.style.bottom = "auto";
+    }
     menu.style.left = `${Math.round(left)}px`;
+    menu.dataset.placement = up ? "above" : "below";
   }
 
   function fillMenu() {
