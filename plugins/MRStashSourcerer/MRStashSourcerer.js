@@ -48,6 +48,16 @@
     return d && d.runPluginTask;    // the job id
   }
 
+  // A quick, read-only call answered at once (no job in Stash's task queue), e.g. mode "browse".
+  async function runPluginOperation(args) {
+    const d = await gqlQuery(
+      `mutation RunPluginOperation($plugin_id: ID!, $args: Map) { runPluginOperation(plugin_id: $plugin_id, args: $args) }`,
+      { plugin_id: PLUGIN_ID, args: args || {} });
+    const out = d && d.runPluginOperation;
+    if (out && typeof out === "object" && out.error) throw new Error(out.error);
+    return out;
+  }
+
   // no-store instead of a ?t=<now> cache-buster: a new address per poll left one more cached
   // response behind every 0.7–10 s for as long as the modal stayed open (task #589).
   async function fetchAssetJSON(filename) {
@@ -1236,6 +1246,116 @@
     return ReactDOM.createPortal ? ReactDOM.createPortal(el, document.body) : el;
   }
 
+  // ── File browser (the whole filesystem Stash sees, files included) ───────────
+  // For the Move over panel: finding Civitai Collection Sync's state folder without typing its path.
+  // Each folder is one runPluginOperation (mode browse), answered at once. Resolves
+  // { path, state } (state: what the folder's state.json holds, or null) or null.
+
+  function useFileBrowser() {
+    const [pending, setPending] = useState(null);
+    const browse = opts => new Promise(done => setPending({ ...(opts || {}), done }));
+    const dialog = pending && ce(FileBrowserDialog, {
+      ...pending, onAnswer: p => { setPending(null); pending.done(p); },
+    });
+    return [browse, dialog];
+  }
+
+  function fmtSize(n) {
+    n = Number(n || 0);
+    if (n < 1024) return `${n} B`;
+    const u = ["KB", "MB", "GB", "TB"];
+    let i = -1;
+    do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+    return `${n.toFixed(n < 10 ? 1 : 0)} ${u[i]}`;
+  }
+
+  function FileBrowserDialog({ title, start, onAnswer }) {
+    const [dir, setDir] = useState(null);         // the browse answer for the folder shown
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState("");
+    const pressRef = useRef(false);
+    const answeredRef = useRef(false);
+    const seqRef = useRef(0);
+    const answer = p => { if (!answeredRef.current) { answeredRef.current = true; onAnswer(p); } };
+
+    (React.useLayoutEffect || useEffect)(() => {
+      const prevFocus = document.activeElement;
+      const onKey = e => { if (e.key === "Escape") { e.stopPropagation(); e.preventDefault(); answer(null); } };
+      window.addEventListener("keydown", onKey, true);
+      return () => {
+        window.removeEventListener("keydown", onKey, true);
+        if (prevFocus && prevFocus.focus && document.contains(prevFocus)) prevFocus.focus();
+      };
+    }, []);
+
+    async function open(path, fallback) {
+      const seq = ++seqRef.current;
+      setLoading(true); setError("");
+      try {
+        const d = await runPluginOperation({ mode: "browse", path: path || "" });
+        if (seq !== seqRef.current) return;
+        setDir(d);
+      } catch (e) {
+        if (seq !== seqRef.current) return;
+        if (fallback !== undefined) { open(fallback); return; }   // a saved folder that's gone: start over
+        setError(e.message);
+      } finally { if (seq === seqRef.current) setLoading(false); }
+    }
+    useEffect(() => { open(start || "", start ? "" : undefined); }, []);
+
+    const state = dir && dir.state;
+    const isState = !!(state && !state.error);
+    const crumbs = [];
+    if (dir) {
+      let acc = "";
+      crumbs.push({ name: "/", path: "/" });
+      for (const part of dir.path.split("/").filter(Boolean)) { acc += "/" + part; crumbs.push({ name: part, path: acc }); }
+    }
+    const el = ce("div", {
+      className: "src-confirm-overlay",
+      onMouseDown: e => { pressRef.current = e.target === e.currentTarget; },
+      onClick: e => { const out = pressRef.current && e.target === e.currentTarget; pressRef.current = false; if (out) answer(null); },
+    },
+      ce("div", { className: "src-confirm src-picker src-fb", role: "dialog", "aria-modal": "true", "aria-label": title || "Choose a folder" },
+        ce("h3", { className: "src-confirm-title" }, title || "Choose a folder"),
+        ce("div", { className: "src-fb-crumbs" },
+          crumbs.map((c, i) => ce(React.Fragment, { key: c.path },
+            i > 1 ? ce("span", { className: "src-muted" }, "/") : null,
+            ce("button", { type: "button", className: "src-fb-crumb", disabled: loading, onClick: () => open(c.path) }, c.name))),
+          loading && ce(IconSpinner)),
+        error && ce("div", { className: "src-error-bar src-inline-bar" }, error),
+        ce("div", { className: "src-tree src-picker-tree src-fb-list" },
+          !dir ? ce("div", { className: "src-muted" }, loading ? "Loading…" : "")
+            : ce(React.Fragment, null,
+                dir.parent && ce("div", { className: "src-node src-fb-up", onClick: () => !loading && open(dir.parent) },
+                  ce("span", { className: "src-caret" }, "↰"), ce("span", { className: "src-node-name" }, "..")),
+                dir.dirs.map(n => ce("div", { key: "d" + n, className: "src-node src-fb-dir", title: joinPath(dir.path, n),
+                  onClick: () => !loading && open(joinPath(dir.path, n)) },
+                  ce("span", { className: "src-caret" }, "▸"), ce(IconFolder), " ", ce("span", { className: "src-node-name" }, n))),
+                dir.files.map(f => ce("div", { key: "f" + f.name,
+                  className: `src-node src-fb-file ${f.name === "state.json" ? "src-fb-hit" : ""}` },
+                  ce("span", { className: "src-caret" }), ce("span", { className: "src-node-name" }, f.name),
+                  ce("span", { className: "src-muted src-fb-size" }, fmtSize(f.size)))),
+                !dir.dirs.length && !dir.files.length && ce("div", { className: "src-muted src-fb-empty" }, "Empty folder."),
+                dir.truncated && ce("div", { className: "src-muted" }, "Only the first 2000 folders and files are shown."))),
+        ce("div", { className: "src-picker-result src-fb-verdict" },
+          !dir ? null
+            : isState ? ce("div", { className: "src-fb-ok" },
+                ce(IconCheck), " Civitai Collection Sync's state folder: ",
+                `${state.collections.length} collection${state.collections.length === 1 ? "" : "s"}, ${state.archives} download archive${state.archives === 1 ? "" : "s"}`,
+                state.collections.length ? ce("div", { className: "src-muted" },
+                  state.collections.slice(0, 8).map(c => c.name).join(" · ") + (state.collections.length > 8 ? " · …" : "")) : null)
+            : state && state.error ? ce("div", { className: "src-cbad" }, state.error)
+            : ce("span", { className: "src-muted" }, "Open the folder that holds state.json and archives/ (the Docker service's /state volume).")),
+        ce("div", { className: "src-confirm-actions" },
+          ce("button", { type: "button", className: "src-btn src-btn-secondary src-picker-cancel", onClick: () => answer(null) }, "Cancel"),
+          ce("button", { type: "button", className: "src-btn src-btn-primary src-picker-ok", disabled: !isState || loading,
+            onClick: () => answer({ path: dir.path, state }) }, "Use this folder"))
+      )
+    );
+    return ReactDOM.createPortal ? ReactDOM.createPortal(el, document.body) : el;
+  }
+
   // ── Pieces ────────────────────────────────────────────────────────────────────
 
   function SyncBar({ have, total, live }) {
@@ -1345,6 +1465,7 @@
     const aliveRef = useRef(true);
     const [askConfirm, confirmDialog] = useConfirm();
     const [pickFolder, pickerDialog] = useFolderPicker();
+    const [browseFiles, browserDialog] = useFileBrowser();
 
     const saving = !!work.save;
     useEffect(() => { setBusyFlag("collections", saving); }, [saving]);
@@ -1556,8 +1677,8 @@
     }
 
     // ── Taking over from the Docker service (Civitai Collection Sync)
-    async function runImport(dry) {
-      if (!impSource.trim()) { setErrorMsg("Enter the Docker service's state folder as Stash sees it (it holds state.json and archives/)."); return; }
+    async function runImport(dry, source = impSource, map = impMap) {
+      if (!source.trim()) { setErrorMsg("Choose the Docker service's state folder first (it holds state.json and archives/)."); return; }
       if (!dry && !await askConfirm("Take over these collections from Civitai Collection Sync?\n" +
         "Its archives are copied and files already on disk are skipped, so nothing is downloaded again. " +
         "Turn the collections off in the Docker service (or stop its container) before Sourcerer syncs them.",
@@ -1565,13 +1686,34 @@
       setMessage("");
       try {
         const s = await task("import", dry ? "Reading the Docker service's state…" : "Importing from the Docker service…", IMPORT_TASK,
-          { source: impSource.trim(), map: impMap.trim(), dry_run: dry ? "true" : "false" });
+          { source: source.trim(), map: map.trim(), dry_run: dry ? "true" : "false" });
         const f = await fetchAssetJSON(IMPORT_FILE).catch(() => null);
         if (!aliveRef.current) return;
-        if (f) setImpReport(f);
+        if (f) {
+          setImpReport(f);
+          setTimeout(() => { const r = document.querySelector(".src-import-report"); if (r && r.scrollIntoView) r.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, 50);
+        }
         if (!dry) { await reloadConfig(); await poll(); }
         if (s) setMessage(s.message[0].toUpperCase() + s.message.slice(1) + ".");
       } catch (e) { if (aliveRef.current) setErrorMsg(e.message); }
+    }
+
+    // Pick the state folder in the file browser, take the path mapping it guessed (when none is set),
+    // and preview straight away, so the whole move needs no typing.
+    async function chooseImportSource() {
+      const got = await browseFiles({ title: "Civitai Collection Sync's state folder", start: impSource.trim() });
+      if (!got || !aliveRef.current) return;
+      const map = impMap.trim() || (got.state && got.state.map) || "";
+      setImpSource(got.path); setImpMap(map);
+      await runImport(true, got.path, map);
+    }
+    async function chooseImportMedia() {
+      const cur = (impMap.split(/[;\n]/).map(x => x.split("=")).find(([src]) => (src || "").trim() === "/media") || [])[1];
+      const p = await pickFolder({ title: "Where Stash sees the Docker service's media folder", current: cur && cur.trim() });
+      if (!p || !aliveRef.current) return;
+      const map = `/media=${p}`;
+      setImpMap(map);
+      if (impSource.trim()) await runImport(true, impSource, map);
     }
 
     // ── Pacing
@@ -1620,7 +1762,7 @@
     const workMsgs = Object.entries(work).filter(([k]) => k !== "save").map(([, m]) => m);
 
     return ce("div", { className: "src-tab src-cs" },
-      confirmDialog, pickerDialog,
+      confirmDialog, pickerDialog, browserDialog,
       ce("div", { className: "src-cs-scroll" },
         errorMsg && ce("div", { className: "src-error-bar src-inline-bar" }, errorMsg),
         message && ce("div", { className: "src-success-bar src-inline-bar" }, message),
@@ -1719,16 +1861,21 @@
             "Takes over the Docker service's Image and Post collections with their folders. Its download archives are copied and files " +
             "already on disk are recognised by the Civitai id in their name, so nothing is downloaded again. Model collections (poses, " +
             "workflows) stay with the Docker service. Preview first; it reads the Docker files and changes nothing."),
-          ce("label", { className: "src-opt" },
-            ce("span", { className: "src-opt-label" }, "Docker service's state folder, as Stash sees it"),
-            ce("input", { className: "src-input src-import-source", type: "text", spellCheck: false, value: impSource, disabled: busy,
-              placeholder: "/civitai-collection-sync/state", onChange: e => setImpSource(e.target.value) }),
-            ce("span", { className: "src-opt-hint" }, "The folder with state.json and archives/ (its /state volume). Mount it into Stash, read-only is fine.")),
-          ce("label", { className: "src-opt" },
-            ce("span", { className: "src-opt-label" }, "Path mapping: Docker path = Stash path"),
-            ce("input", { className: "src-input src-import-map", type: "text", spellCheck: false, value: impMap, disabled: busy,
-              placeholder: "/media=/data/civitai", onChange: e => setImpMap(e.target.value) }),
-            ce("span", { className: "src-opt-hint" }, "Where Stash sees the Docker service's /media volume. Several: separate with ;. Empty = the same paths.")),
+          ce("div", { className: "src-opt" },
+            ce("span", { className: "src-opt-label" }, "Docker service's state folder"),
+            ce("div", { className: "src-cs-row" },
+              ce("button", { className: "src-btn src-btn-secondary src-import-browse", disabled: busy || !!work.import, onClick: chooseImportSource },
+                ce(IconFolder), impSource ? " Change" : " Browse…"),
+              ce("span", { className: "src-muted src-import-source" }, impSource ? ce("code", null, impSource) : "not chosen")),
+            ce("span", { className: "src-opt-hint" }, "The folder with state.json and archives/ (its /state volume). It must be mounted into Stash; read-only is fine. Choosing it previews at once.")),
+          ce("div", { className: "src-opt" },
+            ce("span", { className: "src-opt-label" }, "Where Stash sees the Docker service's media folder"),
+            ce("div", { className: "src-cs-row" },
+              ce("button", { className: "src-btn src-btn-secondary src-import-media", disabled: busy || !!work.import, onClick: chooseImportMedia },
+                ce(IconFolder), " Choose library folder"),
+              ce("input", { className: "src-input src-import-map", type: "text", spellCheck: false, value: impMap, disabled: busy,
+                placeholder: "same paths as Docker", "aria-label": "Path mapping, Docker path = Stash path", onChange: e => setImpMap(e.target.value) })),
+            ce("span", { className: "src-opt-hint" }, "Guessed from the folders Stash can see when you choose the state folder. If the preview says a folder isn't found, choose the library folder that holds the collection folders.")),
           ce("div", { className: "src-cs-row" },
             ce("button", { className: "src-btn src-btn-secondary src-import-preview", disabled: busy || !!work.import, onClick: () => runImport(true) },
               work.import ? ce(IconSpinner) : null, " Preview"),

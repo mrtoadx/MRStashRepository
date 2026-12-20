@@ -1139,6 +1139,9 @@ def plugin_main(raw):
             except Exception as exc:          # never let this break a scan
                 log.debug(f"sync resume check: {exc.__class__.__name__}")
             return {"output": ", ".join(out) or "nothing to do"}
+        if mode == "browse":        # runPluginOperation from the Move over file browser; read-only
+            libs = civitai_sync.library_paths(stash)
+            return {"output": civitai_sync.browse_dir(args.get("path") or (libs[0] if libs else "/"), libs)}
         if mode == "civitai_preview":
             return {"output": civitai_preview(stash, settings, log)}
         if mode == "civitai_apply":

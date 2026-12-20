@@ -1794,6 +1794,86 @@ def docker_collections(source, pairs, now=None):
     return out
 
 
+BROWSE_MAX = 2000      # entries per kind a browse answer lists
+
+
+def guess_media_map(targets, libs, depth=2):
+    """The path mapping ('/media=<folder>') that puts the most of the Docker service's collection
+    targets on folders that exist, looking in each Stash library folder and up to `depth` levels
+    below it. None when no folder holds any of them."""
+    targets = [t.strip("/") for t in targets if str(t or "").strip("/")]
+    if not targets:
+        return None
+    best, best_score = None, 0
+
+    def score(folder):
+        return sum(1 for t in targets if os.path.isdir(os.path.join(folder, t)))
+
+    def walk(folder, level):
+        nonlocal best, best_score
+        n = score(folder)
+        if n > best_score:
+            best, best_score = folder, n
+        if level >= depth:
+            return
+        try:
+            with os.scandir(folder) as it:
+                subs = sorted(e.path for e in it if not e.name.startswith(".") and e.is_dir(follow_symlinks=True))
+        except OSError:
+            return
+        for sub in subs[:200]:
+            walk(sub, level + 1)
+    for lib in libs:
+        walk(norm_folder(lib), 0)
+    return f"{COLLSYNC_MEDIA}={best}" if best else None
+
+
+def browse_dir(path, libs=()):
+    """mode browse (a plugin operation, answered at once): one folder of the filesystem Stash sees,
+    for the Move over panel's file browser. {"path", "parent", "dirs": [name], "files": [{"name",
+    "size"}], "truncated", "state": None | {"collections": [...], "archives": n, "map": guess}}.
+    "state" is set when the folder holds Civitai Collection Sync's state.json."""
+    path = norm_folder(path or "/") or "/"
+    if not os.path.isabs(path):
+        raise SyncError(f"{path}: give an absolute path")
+    if not os.path.isdir(path):
+        raise SyncError(f"{path} isn't a folder Stash can see")
+    dirs, files = [], []
+    try:
+        with os.scandir(path) as it:
+            for e in it:
+                try:
+                    if e.is_dir(follow_symlinks=True):
+                        dirs.append(e.name)
+                    else:
+                        files.append({"name": e.name, "size": e.stat(follow_symlinks=True).st_size})
+                except OSError:
+                    continue
+    except OSError as exc:
+        raise SyncError(f"can't list {path} ({exc.__class__.__name__})") from None
+    dirs.sort(key=str.lower)
+    files.sort(key=lambda f: f["name"].lower())
+    parent = os.path.dirname(path) if path != "/" else None
+    out = {"path": path, "parent": parent, "dirs": dirs[:BROWSE_MAX], "files": files[:BROWSE_MAX],
+           "truncated": len(dirs) > BROWSE_MAX or len(files) > BROWSE_MAX, "state": None}
+    if any(f["name"] == "state.json" for f in files):
+        try:
+            cols = docker_collections(path, [])
+        except SyncError as exc:
+            out["state"] = {"error": str(exc)}
+        else:
+            try:
+                archives = sum(1 for n in os.listdir(os.path.join(path, "archives")) if n.endswith(".sqlite3"))
+            except OSError:
+                archives = 0
+            out["state"] = {
+                "collections": [{k: c[k] for k in ("id", "name", "type", "enabled", "target")} for c in cols],
+                "archives": archives,
+                "map": guess_media_map([c["target"] for c in cols if c["type"] in SYNCABLE_TYPES], libs),
+            }
+    return out
+
+
 def docker_overlap_map(raw_settings, now=None):
     """{Sourcerer collection id: [Docker collections syncing the same folder]} for every enabled
     Sourcerer collection, plus an error string when the Docker state can't be read. Empty when no
