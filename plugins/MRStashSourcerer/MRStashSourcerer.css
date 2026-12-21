@@ -477,6 +477,7 @@
 .src-fb-ok { color: #81c784; }
 .src-fb-ok .src-muted { font-weight: normal; margin-top: 2px; }
 .src-import .src-import-map { flex: 1; min-width: 160px; }
+.src-import-pending { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: space-between; margin: 6px 0; }
 
 @media (max-width: 700px) {
   .src-overlay { padding: 0; }

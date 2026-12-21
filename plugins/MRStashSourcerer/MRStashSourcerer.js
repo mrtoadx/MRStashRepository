@@ -1694,7 +1694,8 @@
           setTimeout(() => { const r = document.querySelector(".src-import-report"); if (r && r.scrollIntoView) r.scrollIntoView({ block: "nearest", behavior: "smooth" }); }, 50);
         }
         if (!dry) { await reloadConfig(); await poll(); }
-        if (s) setMessage(s.message[0].toUpperCase() + s.message.slice(1) + ".");
+        if (s) setMessage(s.message[0].toUpperCase() + s.message.slice(1) + "." +
+          (dry ? " This was only a preview: nothing is set up until you press Import." : ""));
       } catch (e) { if (aliveRef.current) setErrorMsg(e.message); }
     }
 
@@ -1885,6 +1886,16 @@
             "Can't check for the Docker service syncing the same folders: ", view.docker.error),
           impReport && ce("div", { className: "src-import-report" },
             ce("div", { className: "src-muted" }, `${impReport.dry_run ? "Preview" : "Imported"} ${ago(impReport.at)} from `, ce("code", null, impReport.source)),
+            // A preview looks a lot like a finished import (task: the auto-preview after Browse), so say so
+            // and put Import right here.
+            impReport.dry_run && (() => {
+              const n = (impReport.collections || []).filter(r => ["added", "merged"].includes(r.action)).length;
+              return ce("div", { className: "src-cwarn src-import-pending" },
+                ce("span", null, n ? `Preview only: nothing is set up yet. Import to take over ${n} collection${n === 1 ? "" : "s"}.`
+                                   : "Preview only: nothing here can be taken over; see each row."),
+                n ? ce("button", { className: "src-btn src-btn-primary src-btn-sm src-import-run-inline", disabled: busy || !!work.import,
+                  onClick: () => runImport(false) }, work.import ? ce(IconSpinner) : null, ` Import ${n}`) : null);
+            })(),
             (impReport.collections || []).map(r => ce("div", { key: r.id, className: `src-import-row src-import-${r.action}` },
               ce("div", { className: "src-found-main" },
                 ce("strong", null, r.name), ce("span", { className: "src-muted" }, ` ${r.type}${r.enabled ? "" : " · off"}`),
