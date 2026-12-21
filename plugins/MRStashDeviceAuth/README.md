@@ -228,6 +228,12 @@ for headsets** in Stash. While it is on:
   Collection Sync* is not: it reads arbitrary server paths, so it stays in
   Sourcerer's window in Stash. A collection's folder must be inside a Stash
   library folder; Sourcerer refuses any other.
+- **LewdGen reads Sourcerer's recipes (MRStashSourcerer 2.7.0+, sidecar
+  0.12.1, task #692):** `GET /plugins/MRStashSourcerer/assets/civitai_recipes.json`
+  passes on the generation recipes (prompt, checkpoint, LoRAs and weights,
+  settings) Sourcerer exports from its Civitai sidecars. LewdGen, paired like a
+  headset, imports them as known-good recipes. It needs **Plugin tools for
+  headsets** on, like every `/plugins/` path, and only reads: it runs no task.
 - **The Civitai API key is write-only for devices.** The phone apps save it with
   `POST /plugins/MRStashSourcerer/civitai-key` (merged into Sourcerer's
   settings) and only ever get `{saved: true|false}` back. The sidecar doesn't log

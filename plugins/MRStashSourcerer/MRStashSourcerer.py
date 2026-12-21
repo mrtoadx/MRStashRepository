@@ -46,6 +46,8 @@ Plugin modes (`args.mode`):
     collections_stop        stop the loop
     collections_import      take over Civitai Collection Sync's (Docker) collections and archives:
                             `source` (its state folder), `map` (/media=/stash/path), `dry_run`
+    civitai_recipes         the generation recipes in the library's sidecars -> assets/civitai_recipes.json,
+                            for LewdGen's known-good recipes (also after each sync round and look-up)
     (hookContext)           Scene/Image/Gallery.Create.Post: folder rules, plus Civitai info
                             for new scenes unless civitai_disable_hook is on
 
@@ -1010,7 +1012,29 @@ def civitai_lookup(stash, settings, args, log, api=None):
            + (f"; {counts['left']} left for the next run" if counts["left"] else "") + "."
            + (f" {stopped}." if stopped else ""))
     msg = civitai_sync.redact(msg, key)
+    if counts["written"]:
+        try:
+            export_recipes(stash, settings, log)
+        except Exception as exc:          # the look-up itself worked
+            log.warning(f"couldn't write {civitai_sync.RECIPES_FILE} ({exc.__class__.__name__})")
     write_status("error" if stopped and not counts["written"] else "done", msg, 100)
+    log.info(msg)
+    return msg
+
+
+def export_recipes(stash, settings, log):
+    """assets/civitai_recipes.json: the generation recipes (prompt, checkpoint, LoRAs and weights, settings) of the
+    newest Civitai sidecars in the library, which LewdGen imports as known-good recipes (task #692)."""
+    most = civitai_sync.recipes_max(settings)
+    if most <= 0:
+        try:
+            os.unlink(os.path.join(ASSETS_DIR, civitai_sync.RECIPES_FILE))   # nothing stale stays served
+        except OSError:
+            pass
+        msg = f"the recipe export is off ({civitai_sync.RECIPES_SETTING} is 0)"
+    else:
+        summary = civitai_sync.export_recipes(civitai_sync.library_paths(stash), ASSETS_DIR, time.time(), most)
+        msg = civitai_sync.recipes_message(summary)
     log.info(msg)
     return msg
 
@@ -1150,6 +1174,8 @@ def plugin_main(raw):
             return {"output": folder_rules_apply(stash, settings, log)}
         if mode == "civitai_lookup":
             return {"output": civitai_lookup(stash, settings, args, log)}
+        if mode == "civitai_recipes":
+            return {"output": export_recipes(stash, settings, log)}
         if mode in SYNC_MODES:
             return {"output": civitai_sync.redact(collections_task(stash, settings, mode, args, log),
                                                   _sync_key(settings))}

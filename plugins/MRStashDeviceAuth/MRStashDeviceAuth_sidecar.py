@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
 """
-MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.12.0
+MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.12.1
 
 Flask HTTP server that runs inside the Stash Docker container on port 9997
 (configurable). Stash executes this via the plugin task system.
+
+Changelog v0.12.1
+-----------------
+- MRStashSourcerer's civitai_recipes.json is readable through
+  GET /plugins/MRStashSourcerer/assets/ (task #692): the generation recipes
+  (prompt, checkpoint, LoRAs and weights, settings) Sourcerer exports from its
+  Civitai sidecars, which LewdGen imports as known-good recipes with its paired
+  device token.
 
 Changelog v0.12.0
 -----------------
@@ -2297,7 +2305,8 @@ PLUGIN_TOOLS = {
                    "Sync Civitai collections (keeps running)": ("run_id",),
                    "Stop Civitai sync": ("run_id",)},
         # The files Sourcerer's own modal reads; none holds the key (its state files aren't listed).
-        "assets": re.compile(r"^civitai_(status|report|lookup|collections|sync|sync_status)\.json$"),
+        # civitai_recipes.json (Sourcerer 2.7.0+, task #692): the generation recipes LewdGen reads as known-good.
+        "assets": re.compile(r"^civitai_(status|report|lookup|collections|sync|sync_status|recipes)\.json$"),
     },
 }
 PLUGIN_TOOL_FORCED_ARGS = {("MRStashTranscode", "Transcode Scene"): {"copy_to_new": "true"}}

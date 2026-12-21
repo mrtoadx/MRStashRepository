@@ -16,6 +16,9 @@ gallery-dl, this does with urllib, as Sourcerer plugin tasks.
 - Writes the same `<id>.json` sidecar (schema civitai-collection-sync/1) and `<id>.workflow.json`
   / `<id>.prompt.json` for ComfyUI images, so Sourcerer's Civitai Info reads them unchanged.
 - Asks Stash to scan just the new files, so the Create.Post hook tags them and fills their info.
+- After each round, exports the generation recipes in the library's sidecars (prompt, checkpoint, LoRAs
+  and weights, settings) to `assets/civitai_recipes.json`, which LewdGen imports as known-good recipes
+  (task #692).
 
 Over time: Stash runs one job at a time, so a task that loops forever would hold up every scan.
 The "keeps running" task loops (rounds every interval_hours, waiting in between) but steps aside:
@@ -615,6 +618,29 @@ def _with_comfy(out, comfy):
     return out
 
 
+GENERATION_KEYS = ("steps", "sampler", "cfgScale", "seed", "Size", "clipSkip", "Model", "Model hash", "scheduler",
+                   "Schedule type", "denoise")
+
+
+def _generation(meta):
+    """The sidecar's `generation`: the settings in Civitai's generation meta (flat values only)."""
+    return {k: meta.get(k) for k in GENERATION_KEYS
+            if meta.get(k) is not None and not isinstance(meta.get(k), (dict, list))} or None
+
+
+def _meta_hashes(meta):
+    """{"model": <AutoV2>, "lora:<name>": <hash>, ...} from the generation meta, or None."""
+    h = meta.get("hashes")
+    return {str(k): str(v) for k, v in h.items() if isinstance(v, (str, int))} or None if isinstance(h, dict) else None
+
+
+def _meta_resources(meta):
+    """meta.civitaiResources [{type, modelVersionId, modelVersionName, weight}], the most exact list Civitai
+    gives (on-site generations), or None."""
+    r = meta.get("civitaiResources")
+    return _plain([x for x in r if isinstance(x, dict)]) or None if isinstance(r, list) else None
+
+
 def build_sidecar(kwdict, media_name, tags=None, generation=None, post=None, comfy=NOT_CHECKED, now=None):
     """The sidecar for one file; the same fields as collsync's sidecar.build()."""
     f = kwdict.get("file") if isinstance(kwdict.get("file"), dict) else {}
@@ -657,10 +683,11 @@ def build_sidecar(kwdict, media_name, tags=None, generation=None, post=None, com
         "base_model": f.get("baseModel") or meta.get("baseModel"),
         "prompt": meta.get("prompt"),
         "negative_prompt": meta.get("negativePrompt"),
-        "generation": {k: meta.get(k) for k in ("steps", "sampler", "cfgScale", "seed", "Size",
-                                                "clipSkip", "Model", "scheduler", "denoise")
-                       if meta.get(k) is not None} or None,
+        "generation": _generation(meta),
         "resources": _plain(gen.get("resources")) if gen.get("resources") else None,
+        # task #692: what LewdGen maps onto installed models (also in civitai.generation, lifted out here)
+        "hashes": _meta_hashes(meta),
+        "civitai_resources": _meta_resources(meta),
         "stats": _plain(f.get("stats")) if isinstance(f.get("stats"), dict) else None,
         "synced_at": stamp.replace(microsecond=0).isoformat(),
         "civitai": {"image": _plain(f), "tags": _plain(tag_list),
@@ -1065,6 +1092,19 @@ class Syncer:
         if self.prog is not None:
             self.prog["saw_429"] = True
 
+    def export_recipes(self):
+        """assets/civitai_recipes.json for LewdGen (task #692), after a round. Never fails the round."""
+        most = recipes_max(self.s.raw)
+        if most <= 0:
+            return None
+        try:
+            out = export_recipes(self.libraries(), self.assets_dir, self.clock.now(), most)
+        except Exception as exc:
+            self.say("w", f"couldn't write {RECIPES_FILE} ({exc.__class__.__name__})")
+            return None
+        self.say("i", recipes_message(out))
+        return out
+
     # -- library folders
     def libraries(self):
         if self._libs is None:
@@ -1277,6 +1317,7 @@ class Syncer:
                 d["next_round_at"] = self.clock.now() + self.s.interval_hours * 3600
         self.store.update(fn)
         self.write_view()
+        self.export_recipes()
         msg = "Round done. " + ("; ".join(summary) if summary else "Nothing to sync.")
         self.say("i", msg)
         return msg
@@ -2255,3 +2296,133 @@ def maybe_resume(stash, state_dir, plugin_id, now=None):
     run_plugin_task(stash, plugin_id, LOOP_TASK, {"mode": "collections_sync", "relay": "1"})
     return True
 
+
+
+# ---------------------------------------------------------------- generation recipes for LewdGen (task #692)
+
+RECIPES_FILE = "civitai_recipes.json"
+RECIPES_SCHEMA = "mrstash-sourcerer-recipes/1"
+RECIPES_SETTING = "civitai_recipes_max"
+RECIPES_MAX_DEFAULT = 2000
+RECIPE_FILE_BYTES = 4_000_000        # a bigger .json next to media is not a sidecar
+# The sidecar fields a recipe needs; not the raw answers, the author, the paths or the URLs of files.
+RECIPE_KEYS = ("id", "type", "title", "base_model", "width", "height", "rating", "nsfw_level", "page_url",
+               "prompt", "negative_prompt", "generation", "resources", "hashes", "civitai_resources", "stats",
+               "synced_at")
+
+
+def recipes_max(raw_settings):
+    """civitai_recipes_max: how many recipes the export keeps (newest sidecars first); 0 turns it off."""
+    v = (raw_settings or {}).get(RECIPES_SETTING)
+    if v is None or str(v).strip() == "":
+        return RECIPES_MAX_DEFAULT
+    try:
+        return max(int(float(v)), 0)
+    except (TypeError, ValueError):
+        return RECIPES_MAX_DEFAULT
+
+
+def recipe_of(side):
+    """How a sidecar's image was made, as a sidecar with only the fields LewdGen needs (so LewdGen reads each
+    entry like a sidecar file), or None when it isn't a Civitai sidecar or has no prompt (Civitai hides the
+    generation data of some posts). Sidecars written before 2.7.0, and Civitai Collection Sync's, carry the
+    hashes and civitaiResources only in the raw answers; they are lifted out here."""
+    if not isinstance(side, dict) or not str(side.get("schema") or "").startswith("civitai-collection-sync/"):
+        return None
+    civ = side.get("civitai") if isinstance(side.get("civitai"), dict) else {}
+    gen = civ.get("generation") if isinstance(civ.get("generation"), dict) else {}
+    image = civ.get("image") if isinstance(civ.get("image"), dict) else {}
+    meta = gen.get("meta") if isinstance(gen.get("meta"), dict) else (
+        image.get("meta") if isinstance(image.get("meta"), dict) else {})
+    prompt = side.get("prompt") if isinstance(side.get("prompt"), str) else meta.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return None
+    out = {"schema": side.get("schema")}
+    out.update({k: side.get(k) for k in RECIPE_KEYS if side.get(k) is not None})
+    out["prompt"] = prompt
+    if not isinstance(out.get("negative_prompt"), str) and isinstance(meta.get("negativePrompt"), str):
+        out["negative_prompt"] = meta["negativePrompt"]
+    fill = {"generation": _generation(meta), "hashes": _meta_hashes(meta),
+            "civitai_resources": _meta_resources(meta),
+            "resources": _plain(gen.get("resources")) if isinstance(gen.get("resources"), list) else None}
+    for k, v in fill.items():
+        if not out.get(k) and v:
+            out[k] = v
+    if not out.get("base_model") and (image.get("baseModel") or meta.get("baseModel")):
+        out["base_model"] = image.get("baseModel") or meta.get("baseModel")
+    return out
+
+
+def recipe_files(folders):
+    """[(mtime, path)] of the Civitai sidecars under folders, newest first: `.json` files whose name starts with
+    a Civitai image id (`48213380.json`, `48213380_name.json`, `48213380.civitai.json`), not the ComfyUI
+    `.workflow.json` / `.prompt.json`. Hidden folders are skipped, and media is never opened."""
+    found, seen = [], set()
+    for root in folders or ():
+        for d, dirs, files in os.walk(root):
+            dirs[:] = [x for x in dirs if not x.startswith(".")]
+            for f in files:
+                if (not f.endswith(".json") or f.startswith(".") or f.endswith((WORKFLOW_SUFFIX, PROMPT_SUFFIX))
+                        or not ID_NAME.match(f)):
+                    continue
+                p = os.path.join(d, f)
+                real = os.path.realpath(p)
+                if real in seen:
+                    continue
+                seen.add(real)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                if st.st_size <= RECIPE_FILE_BYTES:
+                    found.append((st.st_mtime, p))
+    found.sort(key=lambda x: (-x[0], x[1]))
+    return found
+
+
+def export_recipes(folders, assets_dir, now, most=RECIPES_MAX_DEFAULT):
+    """Write assets/civitai_recipes.json: the generation recipes of the newest sidecars under folders (at most
+    `most`, one per Civitai image id), for LewdGen's known-good recipes. Stash serves it at
+    /plugin/MRStashSourcerer/assets/civitai_recipes.json and the MRStashDeviceAuth sidecar passes it to paired
+    devices. Returns the file's summary (without the recipes)."""
+    files = recipe_files(folders)
+    recipes, ids = [], set()
+    counts = {"sidecars": len(files), "read": 0, "no_prompt": 0, "not_sidecar": 0, "unreadable": 0,
+              "duplicates": 0}
+    budget = max(most * 3, 500)          # sidecars read at most, when many have no prompt
+    for _, path in files:
+        if len(recipes) >= most or counts["read"] >= budget:
+            break
+        counts["read"] += 1
+        try:
+            with open(path, encoding="utf-8") as fh:
+                side = json.load(fh)
+        except (OSError, ValueError):
+            counts["unreadable"] += 1
+            continue
+        if not isinstance(side, dict) or not str(side.get("schema") or "").startswith("civitai-collection-sync/"):
+            counts["not_sidecar"] += 1
+            continue
+        rec = recipe_of(side)
+        if rec is None:
+            counts["no_prompt"] += 1
+            continue
+        key = str(rec.get("id") or "") or path
+        if key in ids:
+            counts["duplicates"] += 1
+            continue
+        ids.add(key)
+        recipes.append(rec)
+    data = {"schema": RECIPES_SCHEMA, "updated_at": int(now), "max": most, "count": len(recipes),
+            "truncated": counts["read"] < len(files), "counts": counts, "recipes": recipes}
+    os.makedirs(assets_dir, exist_ok=True)
+    write_json_atomic(os.path.join(assets_dir, RECIPES_FILE), data, indent=None)
+    return {k: v for k, v in data.items() if k != "recipes"}
+
+
+def recipes_message(summary):
+    n = summary["count"]
+    c = summary["counts"]
+    return (f"{RECIPES_FILE}: {n} generation recipe{'s' * (n != 1)} for LewdGen from {c['sidecars']} sidecar"
+            f"{'s' * (c['sidecars'] != 1)}" + (f", {c['no_prompt']} without a prompt" if c["no_prompt"] else "")
+            + (" (newest only)" if summary["truncated"] else ""))

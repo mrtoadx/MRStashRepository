@@ -6,7 +6,7 @@ description: >
   tags) with a preview before anything is written. Folder Tags tags everything under a library
   folder and can keep tagging new files added there. Collections sets up and watches the Civitai
   collection sync (API key, collections, folders, progress, pacing). Open it with the wand button in the navbar.
-version: 2.6.1
+version: 2.7.0
 exec:
   - python3
   - "{pluginDir}/MRStashSourcerer.py"
@@ -29,6 +29,13 @@ tasks:
     defaultArgs:
       mode: civitai_lookup
       scene_ids: all
+  - name: Export recipes for LewdGen
+    description: >
+      Writes the generation recipes (prompt, checkpoint, LoRAs and weights, settings) of the newest Civitai
+      sidecars in the library to assets/civitai_recipes.json, which LewdGen imports as known-good recipes.
+      Also runs after each sync round and each metadata look-up.
+    defaultArgs:
+      mode: civitai_recipes
   - name: Apply Folder Tag Rules
     description: Re-applies every saved folder tag rule to everything already in its folder.
     defaultArgs:
@@ -138,6 +145,10 @@ settings:
   civitai_lookup_max:
     displayName: "Civitai: max look-ups per run"
     description: "Look up Civitai metadata: at most this many files per run (default 100; 0 = no cap). Each costs up to four API calls."
+    type: NUMBER
+  civitai_recipes_max:
+    displayName: "Civitai: recipes exported for LewdGen"
+    description: "Export recipes for LewdGen: the newest this many sidecars with a prompt go into assets/civitai_recipes.json (default 2000; 0 = no export)."
     type: NUMBER
   civitai_sync_collections:
     displayName: "Civitai sync: collections (JSON)"

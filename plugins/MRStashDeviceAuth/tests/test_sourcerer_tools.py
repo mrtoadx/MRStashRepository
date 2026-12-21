@@ -153,9 +153,10 @@ class AllowlistTest(Base):
     def test_assets(self):
         spec = D.PLUGIN_TOOLS["MRStashSourcerer"]["assets"]
         for ok in ("civitai_status.json", "civitai_report.json", "civitai_sync.json", "civitai_sync_status.json",
-                   "civitai_collections.json", "civitai_lookup.json"):
+                   "civitai_collections.json", "civitai_lookup.json", "civitai_recipes.json"):
             self.assertTrue(spec.match(ok), ok)
-        for bad in ("civitai_sync_state.json", "civitai_import.json", "../config.yml", "civitai_status.json.tmp"):
+        for bad in ("civitai_sync_state.json", "civitai_import.json", "../config.yml", "civitai_status.json.tmp",
+                    "civitai_recipes.json.tmp", "civitai_recipes_cache.json"):
             self.assertFalse(spec.match(bad), bad)
 
     def test_folder_rules_per_plugin(self):
