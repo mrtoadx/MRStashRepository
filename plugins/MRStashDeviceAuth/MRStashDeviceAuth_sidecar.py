@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
 """
-MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.12.1
+MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.13.0
 
 Flask HTTP server that runs inside the Stash Docker container on port 9997
 (configurable). Stash executes this via the plugin task system.
+
+Changelog v0.13.0
+-----------------
+- Stash's scrubber thumbnails for paired devices (task #726): GET /vtt/<scene_id>
+  proxies Stash's /scene/<id>/vtt/thumbs with each cue's sprite reference
+  rewritten to the sidecar's own /sprite/<scene_id> (carrying ?token= when the
+  VTT was fetched with it), and GET /sprite/<scene_id> proxies the
+  /scene/<id>/vtt/sprite image. Read-only and device-token gated like
+  /screenshot; 404 with no body when Stash hasn't generated the sprites.
 
 Changelog v0.12.1
 -----------------
@@ -92,6 +101,8 @@ Endpoints
     GET  /stream/<scene_id>         Authenticated stream proxy (device token)
     GET  /screenshot/<scene_id>     Authenticated screenshot proxy (device token)
     GET  /preview/<scene_id>        Authenticated preview proxy (device token)
+    GET  /vtt/<scene_id>            Scrubber WebVTT (device token); cues point at /sprite/<id>
+    GET  /sprite/<scene_id>         Scrubber sprite sheet (device token); both 404 if not generated
     POST /actions/request           Queue an action, e.g. {type:"delete_scene", scene_id}
                                     optional: delete_file (device's intent: true = delete
                                     the file too, false = remove from library only; omitted
@@ -172,6 +183,7 @@ from collections import deque
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
+from urllib.parse import urlencode
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -2934,6 +2946,97 @@ def preview_proxy(scene_id: str):
         status=upstream.status_code,
         headers=response_headers,
     )
+
+
+# ── Scrubber thumbnails (Stash's sprite sheet + WebVTT) ───────────────────────
+# Read-only, device-token gated like /screenshot. Both answer 404 with no body
+# when Stash hasn't generated the scene's sprites, so a client can just skip
+# hover thumbnails.
+
+_SCENE_ID_RE = re.compile(r"^\d+$")
+# A cue payload: "<sprite url>#xywh=x,y,w,h". Stash writes the sprite's file
+# name (relative to the VTT) or a full URL; either way it points at Stash.
+_VTT_SPRITE_RE = re.compile(r"^[^\s#]*(#xywh=\d+,\d+,\d+,\d+)(?=[ \t]*\r?$)", re.M)
+
+
+def _stash_scrubber_get(scene_id: str, kind: str):
+    """GET Stash's /scene/<id>/vtt/<kind>. Returns (response, None) when Stash
+    has it, else (None, flask response) for 401/404/502."""
+    if not _validate_token(_extract_token()):
+        abort(401, description="Invalid or missing device token.")
+    if not _SCENE_ID_RE.match(scene_id):
+        return None, ("", 404)
+    upstream_headers = {}
+    api_key = _read_stash_api_key()
+    if api_key:
+        upstream_headers["ApiKey"] = api_key
+    try:
+        upstream = requests.get(
+            f"{STASH_BASE}/scene/{scene_id}/vtt/{kind}",
+            headers=upstream_headers,
+            stream=(kind == "sprite"),
+            timeout=(5, 30),
+        )
+    except requests.exceptions.RequestException:
+        return None, (jsonify({"error": f"Could not reach Stash {kind} endpoint"}), 502)
+    if upstream.status_code != 200:
+        upstream.close()
+        # Missing sprites are a plain 404 from Stash; anything else (Stash down,
+        # auth trouble) is reported as such rather than as "not generated".
+        if upstream.status_code == 404:
+            return None, ("", 404)
+        return None, (jsonify({"error": f"Stash {kind} endpoint answered {upstream.status_code}"}), 502)
+    return upstream, None
+
+
+def _rewrite_vtt(text: str, scene_id: str, token_qs: str = "") -> str:
+    """Point every cue's sprite reference at this sidecar's /sprite/<id>."""
+    target = f"/sprite/{scene_id}{token_qs}"
+    return _VTT_SPRITE_RE.sub(lambda m: target + m.group(1), text)
+
+
+@app.get("/vtt/<scene_id>")
+def vtt_proxy(scene_id: str):
+    upstream, err = _stash_scrubber_get(scene_id, "thumbs")
+    if err is not None:
+        return err
+    try:
+        text = upstream.content.decode("utf-8", errors="replace")
+    finally:
+        upstream.close()
+    if not text.lstrip("﻿").startswith("WEBVTT"):
+        return ("", 404)
+    # A client that authenticates with ?token= (an <img>/CSS background can't
+    # send headers) gets the same token on the sprite URL; header clients don't.
+    token_qs = ""
+    if request.args.get("token", "").strip():
+        token_qs = "?" + urlencode({"token": request.args["token"].strip()})
+    data = _rewrite_vtt(text, scene_id, token_qs).encode("utf-8")
+    headers = {"Content-Type": "text/vtt; charset=utf-8", "Cache-Control": "max-age=3600"}
+    return Response(data, status=200, headers=headers)
+
+
+@app.get("/sprite/<scene_id>")
+def sprite_proxy(scene_id: str):
+    upstream, err = _stash_scrubber_get(scene_id, "sprite")
+    if err is not None:
+        return err
+    response_headers = {
+        k: v for k, v in upstream.headers.items()
+        if k in {"Content-Type", "Content-Length", "Cache-Control", "Last-Modified", "ETag"}
+    }
+    response_headers.setdefault("Content-Type", "image/jpeg")
+    response_headers.setdefault("Cache-Control", "max-age=3600")
+
+    def generate():
+        try:
+            for chunk in upstream.iter_content(chunk_size=STREAM_CHUNK_SIZE):
+                if chunk:
+                    yield chunk
+        finally:
+            upstream.close()
+
+    return Response(stream_with_context(generate()), status=200, headers=response_headers)
 
 # ---------------------------------------------------------------------------
 # PID management

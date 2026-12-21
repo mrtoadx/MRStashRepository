@@ -186,6 +186,8 @@ built-in VideoPlayer without a third-party plugin (AVPro Video, HISPlayer).
 | POST | `/revoke` | none | Revoke a device token |
 | POST | `/graphql` | Bearer token | Authenticated GraphQL proxy |
 | GET | `/stream/<id>` | ?token= | Authenticated stream proxy |
+| GET | `/vtt/<id>` | Bearer token or ?token= | Stash's scrubber WebVTT (`/scene/<id>/vtt/thumbs`) with each cue's sprite pointed at the sidecar's `/sprite/<id>` (plus `?token=` if the VTT was fetched with one); 404 when Stash hasn't generated sprites |
+| GET | `/sprite/<id>` | Bearer token or ?token= | Stash's scrubber sprite sheet (`/scene/<id>/vtt/sprite`); 404 when not generated |
 | GET | `/` | none | Approval / management UI |
 | GET | `/plugins` | Bearer token | MRStash plugins the headset can drive (`enabled: false` unless **Plugin tools for headsets** is on) |
 | POST | `/plugins/run` | Bearer token | Start an allowlisted MRStash plugin task `{plugin, task, args}` → `{job_id}` |
