@@ -1,9 +1,19 @@
 #!/usr/bin/env python3
 """
-MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.13.0
+MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.14.0
 
 Flask HTTP server that runs inside the Stash Docker container on port 9997
 (configurable). Stash executes this via the plugin task system.
+
+Changelog v0.14.0
+-----------------
+- Undo window for delete requests (task #813, the phone's Play delete mode):
+  POST /actions/request with type delete_scene takes undo_seconds (1-60). The
+  request is queued as usual but nothing may carry it out until that many
+  seconds have passed: auto-approve waits for the window to end (a timer, also
+  rescheduled after a restart) and an admin's approve skips it meanwhile, so
+  POST /actions/cancel can still withdraw it. The device's view of an action
+  gains undo_until (ISO time, "" when there is none).
 
 Changelog v0.13.0
 -----------------
@@ -107,7 +117,10 @@ Endpoints
                                     optional: delete_file (device's intent: true = delete
                                     the file too, false = remove from library only; omitted
                                     = admin decides), merge_into (keeper scene id: its
-                                    tags/performers/rating absorb this scene's after delete)
+                                    tags/performers/rating absorb this scene's after delete),
+                                    undo_seconds (1-60: nothing carries it out, not even
+                                    auto-approve, until that long after the request, so the
+                                    device can still cancel it; v0.14.0)
     GET  /actions/mine[?scene_id=]  This device's requests + their status
                                     or {type:"update_scene", scene_id, edit:{…}}: a metadata edit
                                     (title, details, date, code, studio, performers, groups,
@@ -278,6 +291,7 @@ PLUGIN_VERSION = _plugin_version()
 ACTION_TYPES          = {"delete_scene", "update_scene"}
 ACTION_HISTORY_DAYS   = 30          # resolved actions older than this are pruned
 ACTION_REASON_MAX_LEN = 280
+ACTION_UNDO_MAX       = 60          # longest undo window a delete request may ask for (seconds)
 
 # Duplicate-manager support
 DUPLICATE_EXCLUDE_TAG = "_DuplicateExclude"
@@ -1705,7 +1719,45 @@ def _action_for_device(a: dict, token_id: str) -> dict:
         "changes":      "\n".join(a.get("changes") or []),
         "edit_json":    json.dumps(a["edit"]) if a.get("edit") else "",
         "auto_approved": bool(a.get("auto_approved")),
+        # Delete requests with an undo window: when it ends ("" = none). Until then the
+        # request stays pending, even with auto-approve on.
+        "undo_until":   a.get("undo_until") or "",
     }
+
+
+def _in_undo_window(a: dict, now=None) -> bool:
+    """A pending request still inside the undo window its device asked for."""
+    until = a.get("undo_until_ts")
+    return bool(until) and (now if now is not None else time.time()) < until
+
+
+def _run_after_undo_window(action_id: str) -> None:
+    """
+    Timer target: the undo window of a delete request has ended. If it is still
+    pending and auto-approve is on, carry it out now (as /actions/request would
+    have done at once without the window). Otherwise it waits for an admin.
+    """
+    with state_lock:
+        a = actions.get(action_id)
+        if not a or a["status"] != "pending":
+            return
+        remaining = (a.get("undo_until_ts") or 0) - time.time()
+        if remaining > 0:   # fired early (clock); try again when it really ends
+            _schedule_after_undo_window(action_id, remaining)
+            return
+        if not settings.get(_auto_approve_key(a["type"])):
+            return
+        a["status"] = "processing"   # claimed: an admin can't resolve it in parallel
+        default_del = bool(settings.get("auto_delete_files"))
+        _save_actions()
+    _run_claimed_action(action_id, "approve", default_del, auto=True)
+
+
+def _schedule_after_undo_window(action_id: str, delay: float) -> None:
+    t = threading.Timer(max(0.0, delay) + 0.05, _run_after_undo_window, args=(action_id,))
+    t.daemon = True
+    t.name = f"undo-window-{action_id}"
+    t.start()
 
 
 def _action_for_admin(a: dict) -> dict:
@@ -1780,6 +1832,7 @@ def action_request():
     reason   = str(body.get("reason") or "").strip()[:ACTION_REASON_MAX_LEN]
     want_del = body.get("delete_file")
     merge_to = str(body.get("merge_into") or "").strip()
+    undo_raw = body.get("undo_seconds")
 
     if a_type not in ACTION_TYPES:
         return jsonify({"error": f"Unsupported action type '{a_type}'"}), 400
@@ -1791,6 +1844,12 @@ def action_request():
         return jsonify({"error": "delete_file must be true, false or omitted"}), 400
     if merge_to and (not merge_to.isdigit() or merge_to == scene_id):
         return jsonify({"error": "merge_into must be a different numeric scene id"}), 400
+    undo_secs = 0
+    if undo_raw is not None:
+        if isinstance(undo_raw, bool) or not isinstance(undo_raw, (int, float)) \
+                or not 0 <= undo_raw <= ACTION_UNDO_MAX:
+            return jsonify({"error": f"undo_seconds must be a number from 0 to {ACTION_UNDO_MAX}"}), 400
+        undo_secs = float(undo_raw)
 
     with state_lock:
         device_name = devices.get(token_id, {}).get("device_name", "Unknown device")
@@ -1834,6 +1893,7 @@ def action_request():
         merge_title = keeper["scene_title"]
 
     now = _now_iso()
+    now_ts = time.time()
     record = {
         "id":           uuid.uuid4().hex[:12],
         "type":         a_type,
@@ -1841,12 +1901,15 @@ def action_request():
         **summary,
         "status":       "pending",
         "requested_at": now,
-        "requested_ts": time.time(),
+        "requested_ts": now_ts,
         "resolved_at":  None,
         "resolved_ts":  None,
         "delete_file":  None,
         "error":        None,
         "warning":      None,
+        "undo_until":    datetime.fromtimestamp(now_ts + undo_secs, timezone.utc).isoformat()
+                         if undo_secs else None,
+        "undo_until_ts": now_ts + undo_secs if undo_secs else None,
         "requested_delete_file": want_del,
         "merge_into":       merge_to or None,
         "merge_into_title": merge_title,
@@ -1856,7 +1919,8 @@ def action_request():
         }],
     }
     with state_lock:
-        auto = bool(settings.get("auto_approve_delete"))
+        # With an undo window, auto-approve waits for it to end (timer below).
+        auto = bool(settings.get("auto_approve_delete")) and not undo_secs
         default_del = bool(settings.get("auto_delete_files"))
         if auto:
             record["status"] = "processing"   # claimed: an admin can't resolve it in parallel
@@ -1864,12 +1928,15 @@ def action_request():
         actions[record["id"]] = record
         _save_actions()
 
-    log.info("Delete requested for scene %s ('%s') by '%s'%s%s",
+    log.info("Delete requested for scene %s ('%s') by '%s'%s%s%s",
              scene_id, summary["scene_title"], device_name,
              "" if want_del is None else f" [delete_file={want_del}]",
-             f" [merge_into={merge_to}]" if merge_to else "")
+             f" [merge_into={merge_to}]" if merge_to else "",
+             f" [undo window {undo_secs:g}s]" if undo_secs else "")
     if auto:
         _run_claimed_action(record["id"], "approve", default_del, auto=True)
+    elif undo_secs:
+        _schedule_after_undo_window(record["id"], undo_secs)
     with state_lock:
         result = _action_for_device(actions[record["id"]], token_id)
     return jsonify({**result, "duplicate": False})
@@ -2697,6 +2764,7 @@ def resolve_actions():
     if decision not in ("approve", "deny"):
         return jsonify({"error": "decision must be 'approve' or 'deny'"}), 400
 
+    held = []
     with state_lock:
         if ids == "all":
             targets = [a for a in actions.values() if a["status"] == "pending"]
@@ -2705,12 +2773,20 @@ def resolve_actions():
                        if i in actions and actions[i]["status"] == "pending"]
         else:
             return jsonify({"error": "ids must be a list or 'all'"}), 400
+        if decision == "approve":
+            # The requesting device can still undo these for a few seconds (task #813).
+            now = time.time()
+            held = [a["id"] for a in targets if _in_undo_window(a, now)]
+            targets = [a for a in targets if a["id"] not in held]
         for a in targets:
             a["status"] = "processing"      # claim so a parallel resolve can't double-run
         _save_actions()
         target_ids = [a["id"] for a in targets]
 
     results = [_run_claimed_action(i, decision, delete_file) for i in target_ids]
+    results += [{"id": i, "status": "pending", "warning": None,
+                 "error": "The device can still undo this request; try again in a few seconds."}
+                for i in held]
     return jsonify({"results": results})
 
 
@@ -3385,6 +3461,11 @@ def main():
     log.info("Loaded %d device(s), %d action(s) (%d pending)", len(devices), len(actions),
              sum(1 for a in actions.values() if a["status"] == "pending"))
     log.info("Settings: %s", ", ".join(f"{k}={'on' if v else 'off'}" for k, v in settings.items()))
+    # Delete requests whose undo window was running when we stopped: auto-approve them
+    # once it ends (at once if it already has).
+    for a in list(actions.values()):
+        if a["status"] == "pending" and a.get("undo_until_ts"):
+            _schedule_after_undo_window(a["id"], a["undo_until_ts"] - time.time())
 
     port = _get_port(stash_input)
     log.info("Starting MRStashDeviceAuth sidecar on :%d (PID %d)", port, os.getpid())

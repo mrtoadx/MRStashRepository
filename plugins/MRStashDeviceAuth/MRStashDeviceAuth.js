@@ -826,8 +826,12 @@
                     setError(j.error || `Resolve failed (${res.status})`);
                 } else {
                     const failed = (j.results || []).filter((r) => r.status === "failed");
+                    // Still in the requesting device's undo window (sidecar 0.14.0): left pending.
+                    const held = (j.results || []).filter((r) => r.status === "pending" && r.error);
                     if (failed.length) {
                         setError(`${failed.length} action(s) failed: ${failed.map((f) => f.error).join("; ")}`);
+                    } else if (held.length) {
+                        setError(`${held.length} request(s) not approved yet: ${held[0].error}`);
                     }
                 }
             } catch (e) { setError(e.message); }
