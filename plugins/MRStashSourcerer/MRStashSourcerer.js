@@ -1062,6 +1062,13 @@
   function joinPath(dir, name) { return String(dir).replace(/\/+$/, "") + "/" + name; }
 
   function num(n) { return Number(n || 0).toLocaleString(); }
+  // Bytes in binary units, as file managers show them: 0 B, 812 KB, 3.4 GB.
+  function bytes(n) {
+    let v = Number(n || 0), i = 0;
+    const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return `${i === 0 || v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+  }
   // "5 min ago" / "in 2 h"
   function ago(t) {
     if (!t) return "never";
@@ -1410,8 +1417,10 @@
             ce("div", { className: "src-cline" },
               `${num(Math.min(have, total))} of ${num(total)} on disk · `,
               have >= total ? "all here" : `${num(total - have)} left`,
-              have > total ? ` (+${num(have - total)} more in the folder than the collection has)` : ""))
-        : ce("div", { className: "src-cline" }, `${num(have)} on disk · collection size not known yet (the next sync counts it)`),
+              have > total ? ` (+${num(have - total)} more in the folder than the collection has)` : "",
+              s.bytes != null ? ce("span", { className: "src-cbytes", title: "Space the folder's files take (media, sidecars, workflows)" }, ` · ${bytes(s.bytes)}`) : null))
+        : ce("div", { className: "src-cline" }, `${num(have)} on disk · collection size not known yet (the next sync counts it)`,
+            s.bytes != null ? ce("span", { className: "src-cbytes", title: "Space the folder's files take (media, sidecars, workflows)" }, ` · ${bytes(s.bytes)}`) : null),
       folderStale && ce("div", { className: "src-cline src-muted" }, "Counts are for the old folder until the next sync or Refresh."),
       live && ce(React.Fragment, null,
         live.total ? ce(SyncBar, { have: live.checked || 0, total: live.total, live: true }) : null,
@@ -1811,7 +1820,10 @@
 
         // Collections
         ce("div", { className: "src-cs-section" },
-          ce("span", { className: "src-label" }, `Synced collections (${cols.length})`)),
+          ce("span", { className: "src-label" }, `Synced collections (${cols.length})`),
+          view && view.bytes != null && cols.length > 0 && ce("span", { className: "src-muted src-cs-total",
+            title: "Space all synced collections' folders take on disk (a folder shared by two collections counts once)" },
+            ` · ${bytes(view.bytes)} on disk`)),
         cfgLoaded && cols.length === 0 && ce("div", { className: "src-muted src-cs-none" }, "None yet. Load yours from Civitai or paste a link below."),
         cols.map(c => ce(CollectionCard, {
           key: c.id, c, stats: statsById[c.id], busy, globalMax,

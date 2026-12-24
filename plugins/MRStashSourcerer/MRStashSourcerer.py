@@ -40,7 +40,7 @@ Plugin modes (`args.mode`):
     collections_add         set up `collection` (id or link) to sync into `folder`
     collections_remove      stop syncing `collection` (its files stay)
     collections_recheck     forget what `collection` downloaded, so the next run re-checks it
-    collections_status      refresh assets/civitai_sync.json (sizes, files on disk, backoff)
+    collections_status      refresh assets/civitai_sync.json (sizes, files and bytes on disk, backoff)
     collections_sync        the sync loop: a round every few hours, stepping aside for other jobs
     collections_sync_once   finish or start one round (`collection`: just that one, now)
     collections_stop        stop the loop
@@ -1112,7 +1112,9 @@ def collections_task(stash, settings, mode, args, log):
         settings = stash.plugin_settings()
     else:
         msg = "status refreshed"
-    view = cs.write_view(cs.Store(state_dir), cs.SyncSettings(settings), ASSETS_DIR, time.time())
+    # Refresh (collections_status) recounts every folder; the other modes reuse unchanged folders' counts.
+    view = cs.write_view(cs.Store(state_dir), cs.SyncSettings(settings), ASSETS_DIR, time.time(),
+                         fresh=mode == "collections_status")
     if mode == "collections_status":
         msg = f"{len(view['collections'])} collection{'s' * (len(view['collections']) != 1)} set up"
     sync_status("done", msg, 100, settings)

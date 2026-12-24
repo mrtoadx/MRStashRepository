@@ -72,6 +72,8 @@ LOOP_TASK = "Sync Civitai collections (keeps running)"
 ONCE_TASK = "Sync Civitai collections once"
 STATE_FILE = "civitai_sync_state.json"
 VIEW_FILE = "civitai_sync.json"
+USAGE_FILE = "civitai_sync_usage.json"   # per-folder counts and bytes, keyed by the folder's mtime
+USAGE_SETTLE_NS = 2 * 10**9              # a folder changed less than this ago is counted again next time
 STATUS_FILE = "civitai_sync_status.json"
 LIST_FILE = "civitai_collections.json"
 COLLECTIONS_SETTING = "civitai_sync_collections"
@@ -839,6 +841,75 @@ def folder_counts(folder):
         return 0, 0
     meta = sum(1 for m in media if os.path.basename(sidecar_path(m)) in names)
     return len(media), meta
+
+
+def folder_scan(folder):
+    """One pass over a collection's folder: {"files", "with_metadata", "bytes"}. files and
+    with_metadata are folder_counts'; bytes is every regular file in it (media, .json sidecars,
+    workflows) but not .part/.tmp downloads in progress or hidden files."""
+    media, names, size = [], set(), 0
+    try:
+        with os.scandir(folder) as it:
+            for e in it:
+                name = e.name
+                if name.startswith(".") or not e.is_file(follow_symlinks=False):
+                    continue
+                names.add(name)
+                if name.endswith((".part", ".tmp")):
+                    continue
+                try:
+                    size += e.stat(follow_symlinks=False).st_size
+                except OSError:
+                    pass
+                if not name.endswith(".json"):
+                    media.append(name)
+    except OSError:
+        return {"files": 0, "with_metadata": 0, "bytes": 0}
+    meta = sum(1 for m in media if os.path.basename(sidecar_path(m)) in names)
+    return {"files": len(media), "with_metadata": meta, "bytes": size}
+
+
+def folder_usage(folders, cache_path, fresh=False):
+    """{folder: folder_scan(folder)} for every folder, cached in cache_path by the folder's mtime.
+    Files only appear, vanish or get replaced by a rename (downloads and sidecars are written to a
+    .part/.tmp first and moved into place), and each of those changes the folder's mtime, so an
+    unchanged mtime means the cached counts and bytes still hold and the folder isn't read again
+    (a folder that changed in the last USAGE_SETTLE_NS is always read).
+    fresh=True (Refresh) recounts every folder anyway."""
+    try:
+        with open(cache_path, encoding="utf-8") as fh:
+            cache = json.load(fh)
+        if not isinstance(cache, dict):
+            cache = {}
+    except (OSError, ValueError):
+        cache = {}
+    out, new_cache, changed = {}, {}, False
+    for folder in folders:
+        if folder in out:
+            continue
+        try:
+            mtime = os.stat(folder).st_mtime_ns
+        except OSError:
+            mtime = None
+        hit = cache.get(folder)
+        if (not fresh and mtime is not None and isinstance(hit, dict) and hit.get("mtime") == mtime
+                and all(isinstance(hit.get(k), int) for k in ("files", "with_metadata", "bytes"))):
+            row = {k: hit[k] for k in ("files", "with_metadata", "bytes")}
+        else:
+            row = folder_scan(folder)
+            changed = True
+        out[folder] = row
+        # A folder changed in the last moments may change again within the same mtime tick
+        # (filesystems store it coarser than ns), so its counts are only trusted once it's quiet.
+        if mtime is not None and time.time_ns() - mtime > USAGE_SETTLE_NS:
+            new_cache[folder] = dict(row, mtime=mtime)
+    if changed or set(new_cache) != set(cache):
+        try:
+            os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
+            write_json_atomic(cache_path, new_cache, indent=None)
+        except OSError:
+            pass
+    return out
 
 
 def empty_state():
@@ -2132,16 +2203,19 @@ def lookup_sidecar(api, media_path, iid, workflows=True, now=None):
     return side
 
 
-def write_view(store, s, assets_dir, now):
+def write_view(store, s, assets_dir, now, fresh=False):
     """assets/civitai_sync.json: every configured collection with its size, files on disk, files
-    left, backoff and last result, plus the loop and the round. No secrets."""
+    left, bytes on disk, backoff and last result, plus the loop and the round. No secrets.
+    Folder counts come from folder_usage's cache unless a folder changed (or fresh)."""
     st = store.load()
+    usage = folder_usage([c["folder"] for c in s.collections], os.path.join(store.dir, USAGE_FILE), fresh)
     rnd = st.get("round")
     docker, docker_error = docker_overlap_map(s.raw, now)
     out = []
     for c in s.collections:
         cs = st["collections"].get(c["id"]) or {}
-        on_disk, with_metadata = folder_counts(c["folder"])
+        u = usage[c["folder"]]
+        on_disk, with_metadata = u["files"], u["with_metadata"]
         total = cs.get("remote_total")
         prog = (rnd or {}).get("progress", {}).get(c["id"]) if rnd else None
         out.append({
@@ -2149,7 +2223,7 @@ def write_view(store, s, assets_dir, now):
             "max_files": c.get("max_files"),
             "url": f"{SITE}/collections/{c['id']}",
             "total": total, "on_disk": on_disk, "left": max(total - on_disk, 0) if isinstance(total, int) else None,
-            "with_metadata": with_metadata,
+            "with_metadata": with_metadata, "bytes": u["bytes"],
             "total_downloaded": cs.get("total_downloaded") or 0,
             "running": bool(cs.get("running")) and bool(rnd),
             "backoff_level": cs.get("backoff_level") or 0, "backoff_until": cs.get("backoff_until"),
@@ -2176,6 +2250,8 @@ def write_view(store, s, assets_dir, now):
                      "pause_between": s.pause_between, "nsfw": s.nsfw == 31, "workflows": s.workflows,
                      "scan": s.scan},
         "collections": out,
+        # each folder once, so two collections sharing a folder don't count its files twice
+        "bytes": sum(u["bytes"] for u in usage.values()),
         "docker": {"source": str(s.raw.get(IMPORT_STATE_SETTING) or "").strip() or None, "error": docker_error,
                    "overlaps": len(docker)},
     }

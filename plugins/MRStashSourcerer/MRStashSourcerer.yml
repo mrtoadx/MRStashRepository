@@ -6,7 +6,7 @@ description: >
   tags) with a preview before anything is written. Folder Tags tags everything under a library
   folder and can keep tagging new files added there. Collections sets up and watches the Civitai
   collection sync (API key, collections, folders, progress, pacing). Open it with the wand button in the navbar.
-version: 2.7.0
+version: 2.8.0
 exec:
   - python3
   - "{pluginDir}/MRStashSourcerer.py"
@@ -60,7 +60,7 @@ tasks:
     defaultArgs:
       mode: collections_list
   - name: Civitai sync status
-    description: Refreshes each collection's size, files on disk, files left and backoff for the Sourcerer UI.
+    description: Refreshes each collection's size, files on disk, files left, space on disk and backoff for the Sourcerer UI.
     defaultArgs:
       mode: collections_status
   - name: Add Civitai collection
