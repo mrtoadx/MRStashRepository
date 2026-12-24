@@ -12,6 +12,7 @@ that plugin's own window, exactly as its icon used to.
 | Duplicate Manager | MRStashDupManager | |
 | Sourcerer | MRStashSourcerer | listed through its `window.MRStashSourcerer` global until it registers itself |
 | Device Auth | MRStashDeviceAuth | dot: sidecar online (green), starting (yellow), offline (red); badge: pending pairings and actions |
+| Cold Storage | MRStashColdStorage | |
 
 The logo shows the sum of the entries' badges. Plugins that aren't installed simply aren't
 listed. Remove MRStashHub and every plugin goes back to its own navbar icon.
