@@ -1,0 +1,221 @@
+name: MRStashSourcerer
+description: >
+  Downloads your Civitai collections into library folders over time, and fills scenes from where
+  their files came from. Civitai Info reads the .json sidecars Civitai
+  Collection Sync writes next to each file (title, details, date, code, URLs, creator studio,
+  tags) with a preview before anything is written. Folder Tags tags everything under a library
+  folder and can keep tagging new files added there. Collections sets up and watches the Civitai
+  collection sync (API key, collections, folders, progress, pacing). Open it with the wand button in the navbar.
+version: 2.8.0
+exec:
+  - python3
+  - "{pluginDir}/MRStashSourcerer.py"
+interface: raw
+tasks:
+  - name: Preview Civitai Info
+    description: Finds every scene with a Civitai Collection Sync sidecar and lists what would change, without writing anything. Review the list in the Sourcerer modal.
+    defaultArgs:
+      mode: civitai_preview
+  - name: Apply Civitai Info
+    description: Writes the changes from the last preview (all of them; the modal can apply a selection).
+    defaultArgs:
+      mode: civitai_apply
+      scene_ids: all
+  - name: Look up Civitai metadata
+    description: >
+      For scenes whose file is named after a Civitai image id (48213380.mp4) but has no .json sidecar:
+      asks Civitai for the image's metadata, writes the sidecar and fills the scene. Paced like the sync,
+      at most civitai_lookup_max (100) per run; stops on a 429.
+    defaultArgs:
+      mode: civitai_lookup
+      scene_ids: all
+  - name: Export recipes for LewdGen
+    description: >
+      Writes the generation recipes (prompt, checkpoint, LoRAs and weights, settings) of the newest Civitai
+      sidecars in the library to assets/civitai_recipes.json, which LewdGen imports as known-good recipes.
+      Also runs after each sync round and each metadata look-up.
+    defaultArgs:
+      mode: civitai_recipes
+  - name: Apply Folder Tag Rules
+    description: Re-applies every saved folder tag rule to everything already in its folder.
+    defaultArgs:
+      mode: folder_rules_apply
+  - name: Sync Civitai collections (keeps running)
+    description: >
+      Downloads new items of the collections set up in civitai_sync_collections, a round every
+      civitai_sync_interval_hours, slowly. It stays in the task list, steps aside whenever another
+      task is waiting and picks up where it left off. Stop it with "Stop Civitai sync".
+    defaultArgs:
+      mode: collections_sync
+  - name: Sync Civitai collections once
+    description: Runs one sync round now (or finishes the one in progress), then ends.
+    defaultArgs:
+      mode: collections_sync_once
+  - name: Stop Civitai sync
+    description: Ends the keeps-running sync at its next step. Downloaded files stay.
+    defaultArgs:
+      mode: collections_stop
+  - name: List my Civitai collections
+    description: Lists the collections on the Civitai account (private ones too) for the Sourcerer UI.
+    defaultArgs:
+      mode: collections_list
+  - name: Civitai sync status
+    description: Refreshes each collection's size, files on disk, files left, space on disk and backoff for the Sourcerer UI.
+    defaultArgs:
+      mode: collections_status
+  - name: Add Civitai collection
+    description: Used by the Sourcerer UI, which passes collection (id or link), folder and optionally max_files.
+    defaultArgs:
+      mode: collections_add
+  - name: Remove Civitai collection
+    description: Used by the Sourcerer UI, which passes collection. The files stay.
+    defaultArgs:
+      mode: collections_remove
+  - name: Re-check Civitai collection
+    description: Used by the Sourcerer UI, which passes collection. Forgets what was downloaded so the next run looks at every item again.
+    defaultArgs:
+      mode: collections_recheck
+  - name: Import from Civitai Collection Sync
+    description: >
+      Takes over the Docker service's Image and Post collections without downloading again: reads
+      its state.json and download archives from civitai_sync_import_state, maps its folders with
+      civitai_sync_import_map, recognises files already on disk by their Civitai id. Use the
+      Collections tab to preview it first.
+    defaultArgs:
+      mode: collections_import
+hooks:
+  - name: Tag and fill new files
+    description: Adds the tags of matching Folder Tags rules to new scenes, images and galleries, fills new scenes from their Civitai sidecar, and restarts the Civitai sync if it should be running but stopped.
+    triggeredBy:
+      - Scene.Create.Post
+      - Image.Create.Post
+      - Gallery.Create.Post
+ui:
+  javascript:
+    - MRStashSourcerer.js
+  css:
+    - MRStashSourcerer.css
+  assets:
+    /: assets/
+settings:
+  civitai_creator_as:
+    displayName: "Civitai: record the creator as"
+    description: "studio (default), performer, both or none. Named after the Civitai username, linked to the profile."
+    type: STRING
+  civitai_parent_studio:
+    displayName: "Civitai: parent studio for creators"
+    description: "Default Civitai. Enter - for no parent."
+    type: STRING
+  civitai_tag_mode:
+    displayName: "Civitai: tags"
+    description: "all (default): add the Civitai tags, creating missing ones; existing: only tags Stash already has; none."
+    type: STRING
+  civitai_max_tags:
+    displayName: "Civitai: max tags per scene"
+    description: "0 (default) = all of them. The post's own tags come first."
+    type: NUMBER
+  civitai_extra_tags:
+    displayName: "Civitai: extra tags"
+    description: "Comma-separated tags added to every matched scene, e.g. Civitai."
+    type: STRING
+  civitai_overwrite:
+    displayName: "Civitai: overwrite fields already set"
+    description: "Replace title, details, date, code and studio that are already filled in. URLs and tags are never removed."
+    type: BOOLEAN
+  civitai_skip_prompt:
+    displayName: "Civitai: leave the prompt out of the details"
+    type: BOOLEAN
+  civitai_path_filter:
+    displayName: "Civitai: only paths containing"
+    description: "Comma-separated; limits Preview/Apply (not the hook), e.g. /data/civitai."
+    type: STRING
+  civitai_disable_hook:
+    displayName: "Civitai: don't fill new scenes on scan"
+    type: BOOLEAN
+  folder_tag_rules:
+    displayName: Folder Tag Rules (JSON)
+    description: >
+      Managed from the Folder Tags tab of the Sourcerer modal (wand button in the navbar).
+      New files under a rule's folder get the rule's tags when scanned.
+    type: STRING
+  civitai_api_key:
+    displayName: "Civitai sync: API key"
+    description: "From civitai.com: avatar, Account settings, API Keys. Anyone who can open this Stash's settings can read it."
+    type: STRING
+  civitai_lookup_max:
+    displayName: "Civitai: max look-ups per run"
+    description: "Look up Civitai metadata: at most this many files per run (default 100; 0 = no cap). Each costs up to four API calls."
+    type: NUMBER
+  civitai_recipes_max:
+    displayName: "Civitai: recipes exported for LewdGen"
+    description: "Export recipes for LewdGen: the newest this many sidecars with a prompt go into assets/civitai_recipes.json (default 2000; 0 = no export)."
+    type: NUMBER
+  civitai_sync_collections:
+    displayName: "Civitai sync: collections (JSON)"
+    description: >
+      Managed from the Collections tab of the Sourcerer modal (or the Add/Remove Civitai collection tasks):
+      [{"id": "123456", "name": "Faves", "type": "Image", "folder": "/data/civitai/faves", "enabled": true, "max_files": 50}].
+      Each folder must be inside a Stash library folder. max_files (optional) overrides the global max per round.
+    type: STRING
+  civitai_sync_root:
+    displayName: "Civitai sync: default folder"
+    description: "A library folder; a collection added without a folder goes to <this>/<collection name>."
+    type: STRING
+  civitai_sync_interval_hours:
+    displayName: "Civitai sync: hours between rounds"
+    description: "Default 6 (at least 0.25)."
+    type: NUMBER
+  civitai_sync_max_files:
+    displayName: "Civitai sync: max new files per collection per round"
+    description: "Default 300; 0 = no cap."
+    type: NUMBER
+  civitai_sync_file_sleep:
+    displayName: "Civitai sync: seconds before each file"
+    description: "Default 4-10 (random in the range)."
+    type: STRING
+  civitai_sync_api_sleep:
+    displayName: "Civitai sync: seconds between API calls"
+    description: "Default 2-5."
+    type: STRING
+  civitai_sync_rate:
+    displayName: "Civitai sync: bandwidth cap per download"
+    description: "Default 2M (bytes a second; 500k, 1.5M...). 0 = no cap."
+    type: STRING
+  civitai_sync_sleep_429:
+    displayName: "Civitai sync: wait after a 429 inside a run"
+    description: "Default 120 seconds (random up to 3x), 4 retries."
+    type: NUMBER
+  civitai_sync_pause_between:
+    displayName: "Civitai sync: pause between collections"
+    description: "Default 30 seconds."
+    type: NUMBER
+  civitai_sync_max_backfill:
+    displayName: "Civitai sync: max metadata backfills per collection per round"
+    description: "Files already on disk without a .json. Default 200; 0 = none."
+    type: NUMBER
+  civitai_sync_pg_only:
+    displayName: "Civitai sync: PG only"
+    description: "Off (default) includes every rating."
+    type: BOOLEAN
+  civitai_sync_no_workflows:
+    displayName: "Civitai sync: don't save ComfyUI workflows"
+    type: BOOLEAN
+  civitai_sync_no_scan:
+    displayName: "Civitai sync: don't ask Stash to scan new files"
+    type: BOOLEAN
+  civitai_sync_site:
+    displayName: "Civitai sync: API site"
+    description: "Default https://civitai.red (civitai.com hides adult content from the API)."
+    type: STRING
+  civitai_sync_state_dir:
+    displayName: "Civitai sync: state folder"
+    description: "Default: the plugin's assets/ folder. Set a folder outside the plugin to keep the sync state when the plugin is reinstalled."
+    type: STRING
+  civitai_sync_import_state:
+    displayName: "Civitai sync: Civitai Collection Sync state folder"
+    description: "The Docker service's /state volume as Stash sees it (holds state.json and archives/). Used to import from it and to warn when both sync the same folder. Empty = no check."
+    type: STRING
+  civitai_sync_import_map:
+    displayName: "Civitai sync: path mapping from the Docker service"
+    description: "Docker path=Stash path, e.g. /media=/data/civitai (several separated by ;). Empty = the same paths."
+    type: STRING
