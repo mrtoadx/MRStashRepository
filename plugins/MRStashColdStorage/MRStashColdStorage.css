@@ -1,0 +1,37 @@
+.mcs-nav-btn {
+  background: transparent; border: none; color: #aaa; cursor: pointer; padding: 6px;
+  display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; line-height: 1;
+}
+.mcs-nav-btn:hover, .mcs-nav-btn:focus-visible { color: #4fc3f7; }
+
+.mcs-overlay {
+  position: fixed; inset: 0; z-index: 2000; background: rgba(0, 0, 0, 0.6);
+  display: flex; align-items: center; justify-content: center; padding: 12px;
+}
+.mcs-modal {
+  background: #1e2228; color: #ddd; border-radius: 8px; width: min(720px, 100%);
+  max-height: 90vh; overflow: auto; padding: 16px 20px; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+}
+.mcs-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+.mcs-header h3 { margin: 0; font-size: 1.2rem; }
+.mcs-close { background: none; border: none; color: #aaa; font-size: 1.6rem; cursor: pointer; line-height: 1; }
+.mcs-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.mcs-btn {
+  background: #394150; color: #eee; border: 1px solid #4a5363; border-radius: 4px; padding: 6px 12px; cursor: pointer;
+}
+.mcs-btn:hover:not(:disabled) { background: #465064; }
+.mcs-btn:disabled { opacity: 0.5; cursor: default; }
+.mcs-btn-primary { background: #137cbd; border-color: #137cbd; }
+.mcs-btn-primary:hover:not(:disabled) { background: #1a8fd8; }
+.mcs-muted { color: #999; font-size: 0.9rem; }
+.mcs-state { font-weight: 600; margin: 8px 0; }
+.mcs-done { color: #6c6; }
+.mcs-done_with_errors, .mcs-running { color: #fb3; }
+.mcs-error, .mcs-state.mcs-error { color: #f66; }
+.mcs-bar { height: 8px; background: #333; border-radius: 4px; overflow: hidden; }
+.mcs-bar > div { height: 100%; background: #137cbd; transition: width 0.3s; }
+.mcs-table { width: 100%; font-size: 0.9rem; border-collapse: collapse; margin: 8px 0; }
+.mcs-table th { text-align: left; color: #999; font-weight: normal; padding: 3px 12px 3px 0; white-space: nowrap; vertical-align: top; }
+.mcs-table td { padding: 3px 0; word-break: break-word; }
+.mcs-list { margin: 6px 0; font-size: 0.85rem; }
+.mcs-list ul { max-height: 200px; overflow: auto; margin: 4px 0; padding-left: 18px; }

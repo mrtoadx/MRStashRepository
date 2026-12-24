@@ -1,0 +1,88 @@
+name: MRStashColdStorage
+description: Cold storage for a Stash library folder on an encrypted ZFS dataset. Sync with storage uploads new and changed files and downloads files from the storage, compressed on the way in and decompressed on the way out. The storage only holds opaque object names; the mapping back to the original paths is sealed inside the storage with the dataset's key file.
+version: 1.0.0
+exec:
+  - python3
+  - "{pluginDir}/MRStashColdStorage.py"
+interface: raw
+tasks:
+  - name: Sync with storage
+    description: Two-way sync of the Local folder with the storage. Uploads new and changed files, downloads files that are newer in the storage or new to this folder. A file deleted here since the last sync stays in the storage only.
+    defaultArgs:
+      mode: sync
+  - name: Upload to storage
+    description: Uploads new and changed files from the Local folder. Never changes local files.
+    defaultArgs:
+      mode: upload
+  - name: Download from storage
+    description: Restores every stored file that is missing here or newer in the storage, then asks Stash to scan the folder.
+    defaultArgs:
+      mode: download
+  - name: Preview sync
+    description: Shows what Sync with storage would upload and download, without changing anything.
+    defaultArgs:
+      mode: preview
+  - name: Check storage
+    description: Checks the key file, the dataset and the manifest, and counts unreferenced objects.
+    defaultArgs:
+      mode: check
+  - name: Verify stored files
+    description: Decompresses every stored file and checks it against its recorded SHA-256. Reads the whole storage.
+    defaultArgs:
+      mode: verify
+  - name: Clean up storage
+    description: Deletes objects the manifest doesn't reference (left behind by an interrupted sync).
+    defaultArgs:
+      mode: cleanup
+ui:
+  javascript:
+    - MRStashColdStorage.js
+  css:
+    - MRStashColdStorage.css
+  assets:
+    /: assets/
+settings:
+  local_dir:
+    displayName: Local folder
+    description: Absolute path of the folder to sync, as Stash sees it (for example /data/archive). Usually a folder inside one of your Stash libraries.
+    type: STRING
+  storage_path:
+    displayName: Storage folder
+    description: Absolute path of the cold store, inside the encrypted dataset's mountpoint. Leave empty to use the dataset's mountpoint. Must be empty the first time.
+    type: STRING
+  zfs_dataset:
+    displayName: ZFS dataset
+    description: The encrypted dataset, for example tank/stash-cold. The plugin refuses an unencrypted one. Leave empty only when Stash can't run zfs (Stash in Docker); the encryption isn't checked then.
+    type: STRING
+  key_file:
+    displayName: Key file
+    description: Absolute path of the dataset's key file (chmod 600, outside the plugin, the Local folder and the storage). Only the path is stored here, never the key. Also seals the name mapping inside the storage.
+    type: STRING
+  zfs_manage:
+    displayName: Unlock the dataset
+    description: Load the key and mount the dataset when it's locked, and lock it again after the task. Needs permission to run zfs load-key and mount (see ZFS command). Off means the dataset must already be unlocked and mounted.
+    type: BOOLEAN
+  zfs_keep_unlocked:
+    displayName: Keep it unlocked afterwards
+    description: Don't unmount and unload the key after a task that unlocked the dataset.
+    type: BOOLEAN
+  zfs_command:
+    displayName: ZFS command
+    description: How to run zfs (default "zfs"). For example "sudo -n zfs" with a sudoers rule for the Stash user; see the README.
+    type: STRING
+  compression:
+    displayName: Compression
+    description: gzip (default, everywhere), xz (smaller, slow) or zstd (fast, Python 3.14+). Stored files keep the codec they were written with.
+    type: STRING
+  compression_level:
+    displayName: Compression level
+    description: Leave empty for the default (gzip 6, xz 6, zstd 3).
+    type: STRING
+  skip_verify:
+    displayName: Skip read-back check
+    description: Don't read each uploaded file back and compare checksums before recording it. Faster, less safe.
+    type: BOOLEAN
+  no_scan_after_download:
+    displayName: Don't scan after download
+    description: Don't ask Stash to scan the Local folder after files were restored.
+    type: BOOLEAN
