@@ -1,4 +1,4 @@
-"""MRStash Cold Storage engine: syncs a local folder with an encrypted ZFS dataset.
+"""MRStash Cold Storage engine: syncs a local folder with a NAS folder or an encrypted ZFS dataset.
 
 Standard library only, so it runs inside Stash's plugin environment and from a shell on the host.
 The Stash plugin (MRStashColdStorage.py) and the CLI at the bottom both call `run()`.
@@ -14,6 +14,11 @@ Storage layout (everything below the storage root):
 Nothing in the storage carries an original name, title, path or extension. Object names are random,
 not derived from content or names. The mapping back lives only in manifest.bin, which is compressed
 and then sealed with a key derived from the key file (the same file that unlocks the ZFS dataset).
+
+The storage is reached through a store object with paths relative to its root: LocalStore (a folder on this
+machine, normally an encrypted ZFS dataset) or smbnas.SmbStore (a NAS folder, with a user name and a password).
+On a NAS the objects themselves are encrypted too (AES-256-GCM, see EncryptedWriter), since nothing there is known
+to be encrypted at rest.
 """
 
 import argparse
@@ -29,6 +34,9 @@ import subprocess
 import sys
 import time
 import zlib
+
+import coldcrypt
+import smbnas
 
 try:  # Python 3.14+
     from compression import zstd as _zstd
@@ -54,6 +62,82 @@ DIRECTIONS = ("both", "upload", "download")
 
 class ColdStorageError(Exception):
     """A problem the user has to fix (settings, key, dataset); shown without a traceback."""
+
+
+FILE_ERRORS = (OSError, ColdStorageError, zlib.error, lzma.LZMAError)   # one file failed; the run goes on
+
+
+# ── Stores ─────────────────────────────────────────────────────────────────────
+
+class _LocalFile:
+    def __init__(self, path, mode):
+        self.f = open(path, mode)
+        self.read, self.write = self.f.read, self.f.write
+
+    def finish(self):
+        self.f.flush()
+        os.fsync(self.f.fileno())
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+
+class LocalStore:
+    """A storage folder on this machine. Relative paths use "/"; smbnas.SmbStore has the same methods."""
+
+    def __init__(self, root):
+        self.name = root
+
+    def path(self, rel):
+        return os.path.join(self.name, *rel.split("/")) if rel else self.name
+
+    def exists(self, rel):
+        return os.path.exists(self.path(rel))
+
+    def mkdir(self, rel):
+        os.makedirs(self.path(rel), exist_ok=True)
+
+    def listdir(self, rel=""):
+        return os.listdir(self.path(rel))
+
+    def size(self, rel):
+        return os.path.getsize(self.path(rel))
+
+    def open_read(self, rel):
+        return _LocalFile(self.path(rel), "rb")
+
+    def open_write(self, rel):
+        return _LocalFile(self.path(rel), "wb")
+
+    def read(self, rel):
+        with open(self.path(rel), "rb") as f:
+            return f.read()
+
+    def write(self, rel, data, new=False):
+        flags = os.O_CREAT | os.O_WRONLY | (os.O_EXCL if new else os.O_TRUNC)
+        with os.fdopen(os.open(self.path(rel), flags, 0o600 if new else 0o666), "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+
+    def replace(self, src, dst):
+        os.replace(self.path(src), self.path(dst))
+
+    def unlink(self, rel):
+        os.unlink(self.path(rel))
+
+    def free(self):
+        return _free(self.name)
+
+
+def _unlink_quietly(store, rel):
+    try:
+        store.unlink(rel)
+    except OSError:
+        pass
 
 
 # ── Manifest sealing ───────────────────────────────────────────────────────────
@@ -132,55 +216,148 @@ def _decompressor(codec):
     raise ColdStorageError(f"an object was stored with {codec!r}, which this Python can't decompress")
 
 
-def compress_file(src, dst, codec, level=None):
-    """Compress src into dst. Returns (sha256 of the original, original size, compressed size)."""
+def compress_stream(src, out, codec, level=None):
+    """Compress the file src into out (anything with write). Returns (sha256 of the original, original size)."""
     comp, h, size = _compressor(codec, level), hashlib.sha256(), 0
-    with open(src, "rb") as fi, open(dst, "wb") as fo:
+    with open(src, "rb") as fi:
         while True:
             buf = fi.read(CHUNK)
             if not buf:
                 break
             h.update(buf)
             size += len(buf)
-            fo.write(comp.compress(buf))
-        fo.write(comp.flush())
-        fo.flush()
-        os.fsync(fo.fileno())
-    return h.hexdigest(), size, os.path.getsize(dst)
+            out.write(comp.compress(buf))
+    out.write(comp.flush())
+    return h.hexdigest(), size
+
+
+def decompress_stream(src, out, codec):
+    """Decompress src (anything with read) into out (None: only hash it). Returns (sha256, size) of the original."""
+    dec, h, size = _decompressor(codec), hashlib.sha256(), 0
+
+    def put(data):
+        nonlocal size
+        h.update(data)
+        size += len(data)
+        if out:
+            out.write(data)
+
+    while True:
+        buf = src.read(CHUNK)
+        if not buf:
+            break
+        put(dec.decompress(buf))
+    if codec == "gzip":
+        put(dec.flush())
+    if not dec.eof:
+        raise ColdStorageError("compressed object is truncated")
+    return h.hexdigest(), size
+
+
+def compress_file(src, dst, codec, level=None):
+    """Compress src into dst. Returns (sha256 of the original, original size, compressed size)."""
+    with _LocalFile(dst, "wb") as fo:
+        sha, size = compress_stream(src, fo, codec, level)
+        fo.finish()
+    return sha, size, os.path.getsize(dst)
 
 
 def decompress_file(src, dst, codec):
     """Decompress src into dst (None: only hash it). Returns (sha256, size) of the original."""
-    dec, h, size = _decompressor(codec), hashlib.sha256(), 0
-    fo = open(dst, "wb") if dst else None
-    try:
-        with open(src, "rb") as fi:
-            while True:
-                buf = fi.read(CHUNK)
-                if not buf:
-                    break
-                out = dec.decompress(buf)
-                h.update(out)
-                size += len(out)
-                if fo:
-                    fo.write(out)
-        if codec == "gzip":
-            tail = dec.flush()
-            h.update(tail)
-            size += len(tail)
-            if fo:
-                fo.write(tail)
-            if not dec.eof:
-                raise ColdStorageError("compressed object is truncated")
-        elif not dec.eof:
+    with open(src, "rb") as fi:
+        return _decompress_to(fi, dst, codec)
+
+
+def _decompress_to(fi, dst, codec):
+    if not dst:
+        return decompress_stream(fi, None, codec)
+    with _LocalFile(dst, "wb") as fo:
+        result = decompress_stream(fi, fo, codec)
+        fo.finish()
+    return result
+
+
+# ── Object encryption (NAS) ────────────────────────────────────────────────────
+# magic + 16-byte random salt, then the compressed stream in 1 MiB chunks, each AES-256-GCM with its tag after it.
+# Every object has its own key: HKDF-SHA256(key file, salt, "mrstash-coldstorage object v1"). Nonce: the chunk
+# number. Associated data: the header, the object id and 1 on the last chunk (else 0), so chunks can't be dropped,
+# reordered, or moved to another object.
+
+ENC = "aes-256-gcm"
+ENC_MAGIC = b"MRCO\x01"
+ENC_SALT = 16
+ENC_TAG = 16
+
+
+class _Cipher:
+    def __init__(self, key_material, oid, salt):
+        self.key = coldcrypt.hkdf(key_material, b"mrstash-coldstorage object v1", 32, salt)
+        self.aad = ENC_MAGIC + salt + oid.encode()
+        self.n = 0
+
+    def _next(self, last):
+        nonce, self.n = self.n.to_bytes(12, "big"), self.n + 1
+        return nonce, self.aad + bytes([1 if last else 0])
+
+    def seal(self, data, last):
+        nonce, aad = self._next(last)
+        ct, tag = coldcrypt.gcm(True, self.key, nonce, aad, data)
+        return ct + tag
+
+    def open(self, blob, last):
+        nonce, aad = self._next(last)
+        try:
+            return coldcrypt.gcm(False, self.key, nonce, aad, blob[:-ENC_TAG], blob[-ENC_TAG:])
+        except coldcrypt.CryptoError:
+            raise ColdStorageError("the stored object is damaged or was written with another key") from None
+
+
+class EncryptedWriter:
+    def __init__(self, f, key_material, oid):
+        salt = os.urandom(ENC_SALT)
+        self.f, self.buf, self.cipher = f, bytearray(), _Cipher(key_material, oid, salt)
+        f.write(ENC_MAGIC + salt)
+
+    def write(self, data):
+        self.buf += data
+        while len(self.buf) > CHUNK:
+            self.f.write(self.cipher.seal(self.buf[:CHUNK], False))
+            del self.buf[:CHUNK]
+
+    def finish(self):
+        self.f.write(self.cipher.seal(self.buf, True))
+        self.buf = bytearray()
+        self.f.finish()
+
+
+class DecryptedReader:
+    def __init__(self, f, key_material, oid):
+        self.f, self.buf, self.end, self.done = f, bytearray(), False, False
+        self._fill(len(ENC_MAGIC) + ENC_SALT)
+        head = bytes(self.buf[:len(ENC_MAGIC) + ENC_SALT])
+        if len(head) != len(ENC_MAGIC) + ENC_SALT or not head.startswith(ENC_MAGIC):
+            raise ColdStorageError("the stored object is damaged")
+        del self.buf[:len(head)]
+        self.cipher = _Cipher(key_material, oid, head[len(ENC_MAGIC):])
+
+    def _fill(self, n):
+        while len(self.buf) < n and not self.end:
+            piece = self.f.read(CHUNK)
+            self.end = not piece
+            self.buf += piece
+
+    def read(self, _n=None):
+        """The next chunk, b"" at the end (whatever size is asked for)."""
+        if self.done:
+            return b""
+        full = CHUNK + ENC_TAG
+        self._fill(full + 1)
+        self.done = len(self.buf) <= full
+        blob = bytes(self.buf[:full])
+        del self.buf[:full]
+        if len(blob) < ENC_TAG:
             raise ColdStorageError("compressed object is truncated")
-        if fo:
-            fo.flush()
-            os.fsync(fo.fileno())
-    finally:
-        if fo:
-            fo.close()
-    return h.hexdigest(), size
+        return self.cipher.open(blob, self.done)
 
 
 # ── Opaque names ───────────────────────────────────────────────────────────────
@@ -192,10 +369,14 @@ def new_object_id(taken=()):
             return oid
 
 
-def object_path(root, oid):
+def object_rel(oid):
     if len(oid) != 32 or any(c not in "0123456789abcdef" for c in oid):
         raise ColdStorageError(f"bad object id in the manifest: {oid!r}")
-    return os.path.join(root, OBJECTS, oid[:2], oid)
+    return f"{OBJECTS}/{oid[:2]}/{oid}"
+
+
+def object_path(root, oid):
+    return os.path.join(root, *object_rel(oid).split("/"))
 
 
 def safe_rel(rel):
@@ -220,7 +401,7 @@ def _inside(path, folder):
 def read_key_file(path, forbidden_dirs=()):
     """The key file's bytes. Refuses a key that others can read or that sits in a synced/served folder."""
     if not path:
-        raise ColdStorageError("set the Key file setting: the path to the file that unlocks the ZFS dataset")
+        raise ColdStorageError("set Key file: the path to the file that unlocks the ZFS dataset")
     if not os.path.isabs(path):
         raise ColdStorageError(f"the key file path must be absolute: {path!r}")
     try:
@@ -291,7 +472,8 @@ class Zfs:
 
 
 class StorageSession:
-    """Opens the storage for one run: checks (and if managed, unlocks and mounts) the encrypted dataset
+    """Opens the storage for one run (.store). A NAS (cfg nas_path): logs in with nas_user and nas_password.
+    Otherwise checks (and if managed, unlocks and mounts) the encrypted dataset
     and takes the storage lock. On exit releases the lock and locks the dataset again if it opened it."""
 
     def __init__(self, cfg, key_file, zfs=None, log=print):
@@ -300,26 +482,36 @@ class StorageSession:
         self.zfs = zfs or Zfs(cmd.split() if isinstance(cmd, str) else cmd)
         self.dataset = (cfg.get("zfs_dataset") or "").strip()
         self.root = (cfg.get("storage_path") or "").strip()
+        self.nas = (cfg.get("nas_path") or "").strip()
+        self.store = None
         self.opened_key = self.mounted = self.locked = False
 
     def __enter__(self):
         try:
-            self._open_dataset()
-            self._check_root()
+            if self.nas:
+                self.store = open_nas(self.cfg)
+            else:
+                self._open_dataset()
+                self._check_root()
+                self.store = LocalStore(self.root)
+            check_format(self.store)
             self._take_lock()
         except BaseException:
-            self._close_dataset()
+            self._close()
             raise
         return self
 
     def __exit__(self, *exc):
         if self.locked:
-            try:
-                os.unlink(os.path.join(self.root, LOCK))
-            except OSError:
-                pass
-        self._close_dataset()
+            _unlink_quietly(self.store, LOCK)
+        self._close()
         return False
+
+    def _close(self):
+        if not self.nas:
+            self._close_dataset()
+        elif self.store:
+            self.store.close()
 
     def _open_dataset(self):
         if not self.dataset:
@@ -329,19 +521,19 @@ class StorageSession:
         p = self.zfs.props(self.dataset)
         if p.get("encryption", "off") in ("off", "-", ""):
             raise ColdStorageError(f"ZFS dataset {self.dataset} isn't encrypted; cold storage needs an "
-                                   f"encrypted dataset (see README, 'Setting up the dataset')")
+                                   f"encrypted dataset (see README, 'Using an encrypted ZFS dataset instead')")
         manage = self.cfg.get("zfs_manage")
         if p.get("keystatus") != "available":
             if not manage:
                 raise ColdStorageError(f"the key of {self.dataset} isn't loaded. Load it on the host "
-                                       f"(zfs load-key {self.dataset}) or switch on 'Unlock the dataset'")
+                                       f"(zfs load-key {self.dataset}) or switch on 'Unlock the dataset' (Advanced)")
             self.zfs.load_key(self.dataset, self.key_file)
             self.opened_key = True
             self.log(f"Loaded the key of {self.dataset}")
         if p.get("mounted") != "yes":
             if not manage:
                 raise ColdStorageError(f"{self.dataset} isn't mounted. Mount it on the host "
-                                       f"(zfs mount {self.dataset}) or switch on 'Unlock the dataset'")
+                                       f"(zfs mount {self.dataset}) or switch on 'Unlock the dataset' (Advanced)")
             self.zfs.mount(self.dataset)
             self.mounted = True
             self.log(f"Mounted {self.dataset}")
@@ -367,85 +559,122 @@ class StorageSession:
 
     def _check_root(self):
         if not self.root:
-            raise ColdStorageError("set Storage folder (or ZFS dataset, to use its mountpoint)")
+            raise ColdStorageError("enter the NAS network path (or, under Advanced, a ZFS dataset or storage folder)")
         if not os.path.isabs(self.root):
             raise ColdStorageError(f"the storage folder must be an absolute path: {self.root!r}")
         if not os.path.isdir(self.root):
             raise ColdStorageError(f"storage folder {self.root} doesn't exist (is the dataset mounted?)")
-        fmt = os.path.join(self.root, FORMAT_FILE)
-        if os.path.exists(fmt):
-            with open(fmt) as f:
-                version = json.load(f).get("format")
-            if version != FORMAT:
-                raise ColdStorageError(f"{self.root} uses cold storage format {version}; this plugin reads {FORMAT}")
-        elif any(n for n in os.listdir(self.root) if not n.startswith(".")):
-            raise ColdStorageError(f"storage folder {self.root} isn't empty and isn't a cold store; "
-                                   f"point it at an empty folder")
-        else:
-            with open(fmt, "w") as f:
-                json.dump({"format": FORMAT}, f)
 
     def _take_lock(self):
-        path = os.path.join(self.root, LOCK)
+        path = self.store.path(LOCK)
         info = json.dumps({"host": socket.gethostname(), "pid": os.getpid(), "since": int(time.time())})
         for _ in range(2):
             try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                self.store.write(LOCK, info.encode(), new=True)
             except FileExistsError:
                 try:
-                    with open(path) as f:
-                        held = json.load(f)
+                    held = json.loads(self.store.read(LOCK))
                 except (OSError, ValueError):
                     held = {}
                 if time.time() - held.get("since", 0) > STALE_LOCK_S:
                     self.log(f"Removing a stale storage lock from {held}", "w")
-                    os.unlink(path)
+                    self.store.unlink(LOCK)
                     continue
                 raise ColdStorageError(f"another sync is running ({held}); if it isn't, delete {path}") from None
-            with os.fdopen(fd, "w") as f:
-                f.write(info)
             self.locked = True
             return
         raise ColdStorageError(f"couldn't take the storage lock {path}")
 
 
+def check_format(store, create=True):
+    """Is this folder a cold store, or empty (then it becomes one, with `create`)? Anything else is refused."""
+    if store.exists(FORMAT_FILE):
+        version = json.loads(store.read(FORMAT_FILE)).get("format")
+        if version != FORMAT:
+            raise ColdStorageError(f"{store.name} uses cold storage format {version}; this plugin reads {FORMAT}")
+    elif any(n for n in store.listdir() if n[0] not in ".#@"):     # "@eaDir", "#recycle": made by the NAS itself
+        raise ColdStorageError(f"storage folder {store.name} isn't empty and isn't a cold store; "
+                               f"point it at an empty folder")
+    elif create:
+        store.write(FORMAT_FILE, json.dumps({"format": FORMAT}).encode())
+
+
+# ── NAS ────────────────────────────────────────────────────────────────────────
+
+def open_nas(cfg):
+    """The connected SmbStore for cfg's nas_path, nas_user and nas_password."""
+    ok, why = coldcrypt.available()
+    if not ok:
+        raise ColdStorageError(f"can't encrypt files for the NAS here: {why}")
+    try:
+        store = smbnas.SmbStore(cfg["nas_path"], cfg.get("nas_user") or "", cfg.get("nas_password") or "")
+    except ValueError as e:
+        raise ColdStorageError(str(e)) from None
+    if not cfg.get("nas_user"):
+        raise ColdStorageError("enter the NAS user name")
+    if not cfg.get("nas_password"):
+        raise ColdStorageError("enter the NAS password")
+    try:
+        return store.connect()
+    except OSError as e:
+        store.close()
+        raise ColdStorageError(f"{store.name}: {e}") from None
+
+
+def test_nas(cfg):
+    """Test connection: log in, write, read back and delete a file, and check the key against what's stored there.
+    Returns {"path", "free_bytes", "stored_files"}."""
+    key = read_key_file((cfg.get("key_file") or "").strip())
+    store = open_nas(cfg)
+    try:
+        check_format(store, create=False)
+        probe, data = f".mrcs-test-{secrets.token_hex(6)}", os.urandom(4096)
+        try:
+            store.write(probe, data)
+            if store.read(probe) != data:
+                raise ColdStorageError("a test file came back changed")
+        finally:
+            _unlink_quietly(store, probe)
+        if store.exists(probe):
+            raise ColdStorageError("this user can write but not delete files there; cold storage needs both")
+        return {"path": store.name, "free_bytes": store.free(),
+                "stored_files": len(Manifest(store, key).load().files)}
+    except OSError as e:
+        raise ColdStorageError(f"{store.name}: {e}") from None
+    finally:
+        store.close()
+
+
 # ── Manifest ───────────────────────────────────────────────────────────────────
 
 class Manifest:
-    def __init__(self, root, key):
-        self.root, self.key = root, key
+    def __init__(self, store, key):
+        self.store, self.key = LocalStore(store) if isinstance(store, str) else store, key
         self.files = {}
 
     def load(self):
-        path = os.path.join(self.root, MANIFEST)
-        if not os.path.exists(path):
-            if os.path.isdir(os.path.join(self.root, OBJECTS)) and any(os.scandir(os.path.join(self.root, OBJECTS))):
-                raise ColdStorageError(f"{self.root} has objects but no manifest; restore {MANIFEST} from "
+        if not self.store.exists(MANIFEST):
+            if self.store.exists(OBJECTS) and self.store.listdir(OBJECTS):
+                raise ColdStorageError(f"{self.store.name} has objects but no manifest; restore {MANIFEST} from "
                                        f"{MANIFEST_PREV} or a snapshot before syncing")
             self.files = {}
             return self
-        with open(path, "rb") as f:
-            data = json.loads(unseal(self.key, f.read()))
+        data = json.loads(unseal(self.key, self.store.read(MANIFEST)))
         if data.get("format") != FORMAT:
             raise ColdStorageError(f"manifest format {data.get('format')} isn't supported")
         self.files = data.get("files") or {}
         for rel, e in self.files.items():
             safe_rel(rel)
-            object_path(self.root, e["id"])
+            object_rel(e["id"])
         return self
 
     def save(self):
-        path = os.path.join(self.root, MANIFEST)
         blob = seal(self.key, json.dumps({"format": FORMAT, "saved": int(time.time()), "files": self.files},
                                          separators=(",", ":"), sort_keys=True).encode())
-        tmp = path + ".part"
-        with open(tmp, "wb") as f:
-            f.write(blob)
-            f.flush()
-            os.fsync(f.fileno())
-        if os.path.exists(path):
-            os.replace(path, os.path.join(self.root, MANIFEST_PREV))
-        os.replace(tmp, path)
+        self.store.write(MANIFEST + ".part", blob)
+        if self.store.exists(MANIFEST):
+            self.store.replace(MANIFEST, MANIFEST_PREV)
+        self.store.replace(MANIFEST + ".part", MANIFEST)
 
     def ids(self):
         return {e["id"] for e in self.files.values()}
@@ -546,11 +775,12 @@ def _free(path):
 
 
 class Syncer:
-    def __init__(self, local_dir, root, key, codec="gzip", level=None, verify=True, log=print, progress=None):
-        self.local_dir, self.root, self.key = local_dir, root, key
+    def __init__(self, local_dir, store, key, codec="gzip", level=None, verify=True, log=print, progress=None,
+                 encrypt=False):
+        self.local_dir, self.store, self.key, self.encrypt = local_dir, store, key, encrypt
         self.codec, self.level, self.verify = codec, level, verify
         self.log, self.progress = log, progress or (lambda done, total, msg: None)
-        self.manifest = Manifest(root, key).load()
+        self.manifest = Manifest(store, key).load()
         self.garbage = []
         self.last_save = time.monotonic()
 
@@ -559,42 +789,49 @@ class Syncer:
             self.manifest.save()
             self.last_save = time.monotonic()
             for oid in self.garbage:
-                try:
-                    os.unlink(object_path(self.root, oid))
-                except OSError:
-                    pass
+                _unlink_quietly(self.store, object_rel(oid))
             self.garbage = []
+
+    def read_object(self, rel, oid, codec, enc, dst=None):
+        """Decrypt (when enc) and decompress a stored file into dst (None: only hash it) -> (sha256, size)."""
+        if enc not in (None, ENC):
+            raise ColdStorageError(f"an object was encrypted with {enc!r}, which this version can't read")
+        with self.store.open_read(rel) as f:
+            return _decompress_to(DecryptedReader(f, self.key, oid) if enc else f, dst, codec)
 
     def upload(self, rel, local_stat):
         src = os.path.join(self.local_dir, safe_rel(rel))
         size, mtime = local_stat
-        if _free(self.root) < size + RESERVE_BYTES:
+        if self.store.free() < size + RESERVE_BYTES:
             raise ColdStorageError(f"not enough room in the storage for a {size} byte file")
         oid = new_object_id(self.manifest.ids())
-        dst = object_path(self.root, oid)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        part = dst + ".part"
+        dst = object_rel(oid)
+        self.store.mkdir(OBJECTS)
+        self.store.mkdir(dst.rpartition("/")[0])
+        part, enc = dst + ".part", ENC if self.encrypt else None
         try:
-            sha, plain, stored = compress_file(src, part, self.codec, self.level)
+            with self.store.open_write(part) as f:
+                out = EncryptedWriter(f, self.key, oid) if enc else f
+                sha, plain = compress_stream(src, out, self.codec, self.level)
+                out.finish()
             st = os.stat(src)
             if (st.st_size, st.st_mtime_ns) != (size, mtime) or plain != size:
-                os.unlink(part)
+                self.store.unlink(part)
                 return "changed while uploading; next sync"
-            if self.verify:
-                vsha, vsize = decompress_file(part, None, self.codec)
-                if (vsha, vsize) != (sha, plain):
-                    os.unlink(part)
-                    raise ColdStorageError(f"read-back check failed for {rel}")
-            os.replace(part, dst)
+            if self.verify and self.read_object(part, oid, self.codec, enc) != (sha, plain):
+                raise ColdStorageError(f"read-back check failed for {rel}")
+            stored = self.store.size(part)
+            self.store.replace(part, dst)
         except BaseException:
-            if os.path.exists(part):
-                os.unlink(part)
+            _unlink_quietly(self.store, part)
             raise
         old = self.manifest.files.get(rel)
         if old:
             self.garbage.append(old["id"])
         self.manifest.files[rel] = {"id": oid, "size": size, "mtime_ns": mtime, "sha256": sha,
                                     "stored": stored, "codec": self.codec, "at": int(time.time())}
+        if enc:
+            self.manifest.files[rel]["enc"] = enc
         return None
 
     def download(self, rel):
@@ -607,7 +844,7 @@ class Syncer:
             raise ColdStorageError(f"not enough room in the local folder for {rel} ({e['size']} bytes)")
         part = os.path.join(os.path.dirname(dst), PART_PREFIX + secrets.token_hex(6) + ".part")
         try:
-            sha, size = decompress_file(object_path(self.root, e["id"]), part, e["codec"])
+            sha, size = self.read_object(object_rel(e["id"]), e["id"], e["codec"], e.get("enc"), part)
             if (sha, size) != (e["sha256"], e["size"]):
                 raise ColdStorageError(f"stored copy of {rel} doesn't match its checksum; nothing was replaced")
             os.utime(part, ns=(e["mtime_ns"], e["mtime_ns"]))
@@ -619,22 +856,27 @@ class Syncer:
     def orphans(self):
         """Objects in the storage that the manifest doesn't reference (an interrupted run leaves these)."""
         ids, found = self.manifest.ids(), []
-        base = os.path.join(self.root, OBJECTS)
-        if os.path.isdir(base):
-            for sub in sorted(os.listdir(base)):
-                for name in sorted(os.listdir(os.path.join(base, sub))):
-                    if name not in ids:
-                        found.append(os.path.join(base, sub, name))
+        if self.store.exists(OBJECTS):
+            for sub in sorted(self.store.listdir(OBJECTS)):
+                if sub.startswith("@"):           # Synology's own folders
+                    continue
+                found += [f"{OBJECTS}/{sub}/{n}" for n in sorted(self.store.listdir(f"{OBJECTS}/{sub}"))
+                          if n not in ids and not n.startswith("@")]
         return found
+
+
+def _ends_run(e):
+    """No use trying the other files: no room, or the NAS is gone."""
+    return getattr(e, "lost", False) or isinstance(e, ColdStorageError) and "not enough room" in str(e)
 
 
 def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=()):
     """One cold storage run. mode: preview | sync | upload | download | check | verify | cleanup.
-    cfg keys: local_dir, storage_path, zfs_dataset, zfs_manage, zfs_keep_unlocked, zfs_command, key_file,
+    cfg keys: local_dir, nas_path + nas_user + nas_password (a NAS; wins over the ZFS keys), storage_path, zfs_dataset, zfs_manage, zfs_keep_unlocked, zfs_command, key_file,
     compression, compression_level, skip_verify. Returns a summary dict (no opaque ids in it)."""
     local_dir = (cfg.get("local_dir") or "").strip()
     if not local_dir or not os.path.isabs(local_dir):
-        raise ColdStorageError("set Local folder to the absolute path of the folder to sync")
+        raise ColdStorageError("set Folder to store: the absolute path of the folder to sync")
     if not os.path.isdir(local_dir):
         raise ColdStorageError(f"local folder {local_dir} doesn't exist")
     local_dir = os.path.realpath(local_dir)
@@ -643,35 +885,40 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=()):
     level = int(level) if str(level or "").strip() else None
     _compressor(codec, level)  # fail early on a bad setting
     key_file = (cfg.get("key_file") or "").strip()
-    storage = (cfg.get("storage_path") or "").strip()
+    nas = bool((cfg.get("nas_path") or "").strip())
+    storage = "" if nas else (cfg.get("storage_path") or "").strip()
     key = read_key_file(key_file, [local_dir] + ([storage] if storage else []) + list(forbidden_dirs))
     direction = {"sync": "both", "preview": "both", "upload": "upload", "download": "download"}.get(mode)
     progress = progress or (lambda done, total, msg: None)
 
     with StorageSession(cfg, key_file, zfs=zfs, log=log) as session:
-        root = session.root
-        if _inside(root, local_dir) or _inside(local_dir, root):
+        store, root = session.store, session.root
+        if nas:
+            pass
+        elif _inside(root, local_dir) or _inside(local_dir, root):
             raise ColdStorageError("the local folder and the storage folder must not contain each other")
-        if _inside(key_file, root):
+        if not nas and _inside(key_file, root):
             raise ColdStorageError("keep the key file outside the storage")
-        s = Syncer(local_dir, root, key, codec, level, verify=not cfg.get("skip_verify"), log=log,
-                   progress=progress)
-        summary = {"mode": mode, "local_dir": local_dir, "stored_files": len(s.manifest.files),
+        s = Syncer(local_dir, store, key, codec, level, verify=not cfg.get("skip_verify"), log=log,
+                   progress=progress, encrypt=nas)
+        summary = {"mode": mode, "local_dir": local_dir, "storage": store.name, "stored_files": len(s.manifest.files),
                    "stored_bytes": sum(e["size"] for e in s.manifest.files.values()),
                    "stored_compressed_bytes": sum(e["stored"] for e in s.manifest.files.values())}
 
         if mode in ("check", "verify", "cleanup"):
             orphans = s.orphans()
             summary["orphans"] = len(orphans)
-            summary["storage_free_bytes"] = _free(root)
+            summary["storage_free_bytes"] = store.free()
             if mode == "verify":
                 bad, total = [], len(s.manifest.files)
                 for i, (rel, e) in enumerate(sorted(s.manifest.files.items())):
                     progress(i, total, "verifying")
                     try:
-                        if decompress_file(object_path(root, e["id"]), None, e["codec"]) != (e["sha256"], e["size"]):
+                        if s.read_object(object_rel(e["id"]), e["id"], e["codec"], e.get("enc")) != (e["sha256"], e["size"]):
                             bad.append(rel)
-                    except (OSError, ColdStorageError, zlib.error, lzma.LZMAError) as err:
+                    except FILE_ERRORS as err:
+                        if getattr(err, "lost", False):
+                            raise
                         bad.append(rel)
                         log(f"{rel}: {err}", "w")
                 summary["damaged"] = bad
@@ -679,7 +926,7 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=()):
                     "e" if bad else "i")
             if mode == "cleanup":
                 for p in orphans:
-                    os.unlink(p)
+                    store.unlink(p)
                 summary["removed_orphans"] = len(orphans)
                 log(f"Removed {len(orphans)} unreferenced objects")
             return summary
@@ -706,10 +953,10 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=()):
                     else:
                         uploaded.append(rel)
                         log(f"Uploaded {rel}", "d")
-                except (OSError, ColdStorageError, zlib.error, lzma.LZMAError) as e:
+                except FILE_ERRORS as e:
                     errors.append((rel, str(e)))
                     log(f"Upload failed for {rel}: {e}", "e")
-                    if isinstance(e, ColdStorageError) and "not enough room" in str(e):
+                    if _ends_run(e):
                         break
                 done += 1
                 s.checkpoint()
@@ -719,10 +966,10 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=()):
                     s.download(rel)
                     downloaded.append(rel)
                     log(f"Downloaded {rel}", "d")
-                except (OSError, ColdStorageError, zlib.error, lzma.LZMAError) as e:
+                except FILE_ERRORS as e:
                     errors.append((rel, str(e)))
                     log(f"Download failed for {rel}: {e}", "e")
-                    if isinstance(e, ColdStorageError) and "not enough room" in str(e):
+                    if _ends_run(e):
                         break
                 done += 1
         finally:
@@ -749,9 +996,12 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=()):
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="MRStash Cold Storage: sync a folder with an encrypted ZFS dataset")
+    ap = argparse.ArgumentParser(description="MRStash Cold Storage: sync a folder with a NAS or an encrypted ZFS dataset")
     ap.add_argument("mode", choices=["preview", "sync", "upload", "download", "check", "verify", "cleanup"])
     ap.add_argument("--local", required=True, help="local folder to sync")
+    ap.add_argument("--nas", default="", help=r"NAS network path, e.g. \\192.168.1.20\stash-cold")
+    ap.add_argument("--user", default="", help="NAS user name")
+    ap.add_argument("--password-file", default="", help="file holding the NAS password (never an argument)")
     ap.add_argument("--storage", default="", help="storage folder (default: the dataset's mountpoint)")
     ap.add_argument("--dataset", default="", help="encrypted ZFS dataset, e.g. tank/stash-cold")
     ap.add_argument("--key-file", required=True, help="file holding the dataset key")
@@ -762,7 +1012,12 @@ def main(argv=None):
     ap.add_argument("--level", default="")
     ap.add_argument("--skip-verify", action="store_true")
     a = ap.parse_args(argv)
-    cfg = {"local_dir": a.local, "storage_path": a.storage, "zfs_dataset": a.dataset, "key_file": a.key_file,
+    password = ""
+    if a.password_file:
+        with open(a.password_file) as f:
+            password = f.read().rstrip("\r\n")
+    cfg = {"nas_path": a.nas, "nas_user": a.user, "nas_password": password,
+           "local_dir": a.local, "storage_path": a.storage, "zfs_dataset": a.dataset, "key_file": a.key_file,
            "zfs_manage": a.manage, "zfs_keep_unlocked": a.keep_unlocked, "zfs_command": a.zfs_command,
            "compression": a.compression, "compression_level": a.level, "skip_verify": a.skip_verify}
 
@@ -771,7 +1026,7 @@ def main(argv=None):
 
     try:
         summary = run(cfg, a.mode, log=log)
-    except ColdStorageError as e:
+    except (ColdStorageError, smbnas.NasError) as e:
         log(str(e), "e")
         return 1
     print(json.dumps(summary, indent=2))

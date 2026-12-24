@@ -35,3 +35,29 @@
 .mcs-table td { padding: 3px 0; word-break: break-word; }
 .mcs-list { margin: 6px 0; font-size: 0.85rem; }
 .mcs-list ul { max-height: 200px; overflow: auto; margin: 4px 0; padding-left: 18px; }
+
+.mcs-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; margin-bottom: 12px; }
+@media (max-width: 560px) { .mcs-form { grid-template-columns: 1fr; } }
+.mcs-field { display: block; margin: 0; color: #bbb; font-size: 0.9rem; }
+.mcs-setup input:not([type="checkbox"]), .mcs-setup select {
+  display: block; width: 100%; margin-top: 4px; padding: 7px 9px; font-size: 1rem;
+  background: #12151a; color: #eee; border: 1px solid #4a5363; border-radius: 4px;
+}
+.mcs-setup input:focus, .mcs-setup select:focus { outline: 2px solid #137cbd; outline-offset: 0; }
+.mcs-setup input::placeholder { color: #6b7380; }
+.mcs-check { display: block; margin: 4px 0; font-size: 0.9rem; color: #bbb; }
+.mcs-chip { font-size: 0.78rem; padding: 1px 7px; border-radius: 9px; background: #343b47; color: #aaa; }
+.mcs-chip.mcs-ok { background: #1f4a2c; color: #9be3ac; }
+.mcs-result { font-size: 0.9rem; min-height: 1.4em; word-break: break-word; }
+.mcs-result.mcs-ok { color: #6c6; }
+.mcs-key { font-size: 0.85rem; color: #999; margin: 4px 0; }
+.mcs-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.mcs-setup .mcs-row input { flex: 1 1 240px; width: auto; margin: 0; }
+.mcs-recovery { border: 1px solid #fb3; border-radius: 6px; padding: 10px 12px; margin: 8px 0; font-size: 0.9rem; }
+.mcs-recovery code { display: block; margin: 8px 0; padding: 8px; background: #12151a; color: #fff; user-select: all; }
+.mcs-advanced > summary, .mcs-more > summary { cursor: pointer; color: #999; font-size: 0.9rem; }
+.mcs-advanced > summary { margin-bottom: 8px; }
+.mcs-group { border-top: 1px solid #333a45; margin-top: 12px; padding-top: 10px; }
+.mcs-group h4 { font-size: 0.95rem; margin: 0 0 4px; }
+.mcs-group p { margin-bottom: 8px; }
+.mcs-tasks { border-top: 1px solid #333a45; padding-top: 14px; margin-top: 12px; align-items: center; }

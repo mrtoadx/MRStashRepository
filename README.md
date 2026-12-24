@@ -33,7 +33,7 @@ The default license is set to [AGPL-3.0](/LICENCE). Before publishing any plugin
 | MRStashVRTagger | Audits the "Virtual Reality" tag |
 | MRStashDupManager | phash duplicate finder and review |
 | MRStashDeviceAuth | Headset pairing and authenticated stream proxy (sidecar) |
-| MRStashColdStorage | Cold storage for a library folder on an encrypted ZFS dataset: compressed, opaque names, two-way sync |
+| MRStashColdStorage | Cold storage for a library folder on a NAS (network path, user, password) or an encrypted ZFS dataset: encrypted, compressed, opaque names, two-way sync |
 
 ## Plugin sync
 

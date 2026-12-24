@@ -1,22 +1,23 @@
 (function () {
   "use strict";
 
-  // MRStash Cold Storage: a small window with the task buttons and the last run's status.
-  // The work happens in the plugin's Python tasks; this only starts them and reads
-  // /plugin/MRStashColdStorage/assets/coldstorage_status.json.
+  // MRStash Cold Storage: one window with the NAS form (the same fields and buttons as GenHub's Cold storage
+  // card), the task buttons and the last run's status. The work happens in the plugin's Python: the form talks to
+  // it through runPluginOperation (settings, save, test, restore_key), the buttons start its tasks, and the status
+  // is /plugin/MRStashColdStorage/assets/coldstorage_status.json.
 
   const PLUGIN_ID = "MRStashColdStorage";
   const PluginApi = window.PluginApi;
   const LOG = (...a) => console.log("[MRStashColdStorage]", ...a);
 
   const ACTIONS = [
-    { task: "Sync with storage", label: "Sync with storage", primary: true,
+    { task: "Sync with storage", label: "Sync now", primary: true,
       help: "Upload new and changed files, download files new or newer in the storage." },
-    { task: "Upload to storage", label: "Upload only", help: "Never changes local files." },
-    { task: "Download from storage", label: "Download / restore", help: "Restores everything missing here, then scans." },
     { task: "Preview sync", label: "Preview", help: "What a sync would do, without changing anything." },
-    { task: "Check storage", label: "Check", help: "Key file, dataset, manifest." },
-    { task: "Verify stored files", label: "Verify", help: "Reads back every stored file. Slow." },
+    { task: "Download from storage", label: "Restore all", help: "Brings back every stored file missing here, then scans." },
+    { task: "Upload to storage", label: "Upload only", more: true, help: "Never changes local files." },
+    { task: "Check storage", label: "Check", more: true, help: "Connection, key, manifest, free space." },
+    { task: "Verify stored files", label: "Verify", more: true, help: "Reads back every stored file. Slow." },
   ];
 
   async function gql(query, variables) {
@@ -37,6 +38,25 @@
       }`,
       { plugin_id: PLUGIN_ID, task_name: taskName }
     );
+  }
+
+  // Answered at once, not a job in Stash's task queue.
+  async function operation(mode, args) {
+    const d = await gql(
+      `mutation RunPluginOperation($plugin_id: ID!, $args: Map) { runPluginOperation(plugin_id: $plugin_id, args: $args) }`,
+      { plugin_id: PLUGIN_ID, args: { mode, ...args } });
+    const out = d.runPluginOperation;
+    if (!out || typeof out !== "object") throw new Error("the plugin didn't answer (see Stash's log)");
+    if (out.error) throw new Error(out.error);
+    return out;
+  }
+
+  async function libraryFolders() {
+    try {
+      return (await gql("query { configuration { general { stashes { path } } } }")).configuration.general.stashes.map(s => s.path);
+    } catch (_) {
+      return [];
+    }
   }
 
   async function fetchStatus() {
@@ -77,7 +97,7 @@
     box.replaceChildren();
     if (!st) {
       box.append(el("p", { className: "mcs-muted" },
-        "No run yet. Set Local folder, ZFS dataset and Key file under Settings → Plugins → MRStashColdStorage, then Check."));
+        "No sync yet."));
       return;
     }
     const when = new Date((st.finished_at || st.updated_at || st.started_at) * 1000).toLocaleString();
@@ -93,7 +113,8 @@
     const s = st.summary;
     if (!s) return;
     const rows = [
-      ["Local folder", s.local_dir],
+      ["Folder", s.local_dir],
+      ...(s.storage ? [["Storage", s.storage]] : []),
       ["In storage", `${s.stored_files} files, ${bytes(s.stored_bytes)} → ${bytes(s.stored_compressed_bytes)} compressed`],
     ];
     if (s.upload != null) rows.push(["Plan", `${s.upload} to upload (${bytes(s.upload_bytes)}), ${s.download} to download (${bytes(s.download_bytes)}), ${s.same} in sync, ${s.kept_cold} kept in storage only, ${s.skipped} skipped`]);
@@ -102,10 +123,195 @@
     if (s.storage_free_bytes != null) rows.push(["Free in storage", bytes(s.storage_free_bytes)]);
     if (s.damaged) rows.push(["Damaged", s.damaged.length ? s.damaged.join(", ") : "none"]);
     box.append(el("table", { className: "mcs-table" }, rows.map(([k, v]) => el("tr", null, el("th", null, k), el("td", null, v)))));
+    const add = (...lists) => box.append(...lists.filter(Boolean));
     if (s.mode === "preview" && s.pending) {
-      box.append(list("Would upload", s.pending.upload), list("Would download", s.pending.download));
+      add(list("Would upload", s.pending.upload), list("Would download", s.pending.download));
     }
-    box.append(list("Downloaded", s.downloaded_paths), list("Skipped", s.skipped_detail), list("Errors", s.errors));
+    add(list("Downloaded", s.downloaded_paths), list("Skipped", s.skipped_detail), list("Errors", s.errors));
+  }
+
+  // ── The form ───────────────────────────────────────────────────────────────
+  // onReady(bool): is there a saved setup the tasks can run with?
+
+  function buildForm(onReady) {
+    const input = (attrs) => el("input", { autocomplete: "off", spellcheck: "false", ...attrs });
+    const field = (label, control, chip) => el("label", { className: "mcs-field" },
+      el("span", null, label, chip ? " " : null, chip), control);
+    const check = (label, control) => el("label", { className: "mcs-check" }, control, " ", label);
+    const box = () => el("input", { type: "checkbox" });
+
+    const f = {
+      nas_path: input({ placeholder: "\\\\192.168.1.20\\stash-cold" }),
+      nas_user: input({ placeholder: "stash" }),
+      local_dir: input({ placeholder: "/data/archive", list: "mcs-folders" }),
+      zfs_dataset: input({ placeholder: "tank/stash-cold" }),
+      storage_path: input({ placeholder: "the dataset's mountpoint" }),
+      key_file: input({ placeholder: "/root/keys/stash-cold.key" }),
+      zfs_command: input({ placeholder: "zfs" }),
+      zfs_manage: box(), zfs_keep_unlocked: box(),
+      compression: el("select", null, ["gzip", "xz", "zstd"].map(c => el("option", { value: c }, c))),
+      compression_level: input({ placeholder: "default", inputmode: "numeric" }),
+      skip_verify: box(), no_scan_after_download: box(),
+    };
+    const password = el("input", { type: "password", autocomplete: "new-password" });
+    const pwChip = el("span", { className: "mcs-chip" });
+    const keyChip = el("span", { className: "mcs-chip" });
+    const folders = el("datalist", { id: "mcs-folders" });
+    const result = el("div", { className: "mcs-result", "aria-live": "polite" });
+    const recovery = el("div", { className: "mcs-recovery", role: "alert", hidden: "" });
+    const saveBtn = el("button", { className: "mcs-btn mcs-btn-primary", onclick: () => submit(false) }, "Save");
+    const testBtn = el("button", { className: "mcs-btn", onclick: () => submit(true) }, "Test connection");
+    const code = input({ placeholder: "ABCD-EFGH-…", "aria-label": "Recovery code" });
+    const restoreBtn = el("button", { className: "mcs-btn", onclick: restore }, "Restore key");
+
+    const zfs = el("div", { className: "mcs-group" },
+      el("h4", null, "Encrypted ZFS dataset instead of a NAS"),
+      el("p", { className: "mcs-muted" }, "Only when Stash runs on the machine with the ZFS pool. Used while Network path is empty."),
+      el("div", { className: "mcs-form" },
+        field("ZFS dataset", f.zfs_dataset), field("Storage folder", f.storage_path),
+        field("Key file", f.key_file), field("ZFS command", f.zfs_command)),
+      check("Unlock the dataset for a task, lock it again after", f.zfs_manage),
+      check("Keep it unlocked afterwards", f.zfs_keep_unlocked));
+    const advanced = el("details", { className: "mcs-advanced" }, el("summary", null, "Advanced"),
+      el("div", { className: "mcs-form" },
+        field("Compression", f.compression), field("Compression level", f.compression_level)),
+      check("Skip the read-back check of uploads (faster, less safe)", f.skip_verify),
+      check("Don't scan in Stash after a restore", f.no_scan_after_download),
+      el("div", { className: "mcs-group" },
+        el("h4", null, "Restore the NAS key"),
+        el("p", { className: "mcs-muted" }, "For a new Stash, or one that lost its key: the recovery code shown when the key was made."),
+        el("div", { className: "mcs-row" }, code, restoreBtn)),
+      zfs);
+
+    const root = el("div", { className: "mcs-setup" },
+      el("div", { className: "mcs-form" },
+        field("Network path", f.nas_path), field("Folder to store", f.local_dir),
+        field("User", f.nas_user), field("Password", password, pwChip)),
+      folders,
+      el("div", { className: "mcs-actions" }, saveBtn, testBtn),
+      result, recovery,
+      el("div", { className: "mcs-key" }, "Encryption key ", keyChip),
+      advanced);
+
+    let dirty = false, busy = false, saved = null;
+
+    function say(text, kind) {
+      result.className = `mcs-result${kind ? ` mcs-${kind}` : ""}`;
+      result.textContent = text;
+    }
+
+    function buttons() {
+      const nas = !!f.nas_path.value.trim();
+      testBtn.textContent = dirty ? "Save and test" : "Test connection";
+      testBtn.disabled = busy || !nas;
+      testBtn.title = nas ? "Logs in, writes, reads back and deletes a file on the NAS" : "Enter the network path first";
+      saveBtn.disabled = busy;
+      restoreBtn.disabled = busy;
+    }
+
+    function show(d) {
+      saved = d;
+      const s = d.settings;
+      for (const [k, e] of Object.entries(f)) {
+        if (e.type === "checkbox") e.checked = !!s[k];
+        else e.value = k === "zfs_command" && s[k] === "zfs" ? "" : s[k] || "";
+      }
+      password.value = "";
+      password.placeholder = d.password_set ? "unchanged" : "";
+      pwChip.textContent = d.password_set ? "set" : "not set";
+      pwChip.classList.toggle("mcs-ok", d.password_set);
+      const key = d.own_key_file ? "your key file (Advanced)" : d.key_set ? "set" : "made when you save";
+      keyChip.textContent = key;
+      keyChip.classList.toggle("mcs-ok", d.own_key_file || d.key_set);
+      dirty = false;
+      buttons();
+      onReady(!!(s.local_dir && (s.nas_path ? d.password_set : s.zfs_dataset || s.storage_path)));
+    }
+
+    function showRecovery(text) {
+      const codeBox = el("code", null, text);
+      recovery.replaceChildren(
+        el("b", null, "Store this recovery code in your password manager now."),
+        " Files on the NAS are encrypted: without this code a new Stash can't read them. It's shown only this once.",
+        codeBox,
+        el("div", { className: "mcs-row" },
+          el("button", { className: "mcs-btn", onclick: e => {
+            const done = t => { e.target.textContent = t; };
+            if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => done("Copied"), () => done("Select and copy it"));
+            else { getSelection().selectAllChildren(codeBox); done("Press Ctrl+C"); }
+          } }, "Copy"),
+          el("button", { className: "mcs-btn mcs-btn-primary", onclick: () => { recovery.replaceChildren(); recovery.hidden = true; } }, "I stored it")));
+      recovery.hidden = false;
+    }
+
+    async function save() {
+      const settings = {};
+      for (const [k, e] of Object.entries(f)) settings[k] = e.type === "checkbox" ? e.checked : e.value.trim();
+      const args = { settings };
+      if (password.value) args.password = password.value;
+      const d = await operation("save", args);
+      if (d.recovery_code) showRecovery(d.recovery_code);
+      show(d);
+    }
+
+    async function submit(test) {
+      busy = true;
+      buttons();
+      let step = test && !dirty ? "Test" : "Save";
+      try {
+        if (!test || dirty) await save();
+        if (!test) return say("Saved.", "ok");
+        step = "Test";
+        say("Testing the NAS…");
+        const t = await operation("test");
+        say(`✓ Connected to ${t.path} · ${bytes(t.free_bytes)} free${t.stored_files ? ` · ${t.stored_files} files stored` : ""}`, "ok");
+      } catch (e) {
+        say(`✗ ${step === "Save" ? "Not saved" : "Test failed"}: ${e.message}`, "error");
+      } finally {
+        busy = false;
+        buttons();
+      }
+    }
+
+    async function restore() {
+      if (!code.value.trim()) return say("Enter the recovery code.", "error");
+      try {
+        let d = await operation("restore_key", { recovery_code: code.value });
+        if (d.confirm) {
+          if (!window.confirm(d.confirm)) return;
+          d = await operation("restore_key", { recovery_code: code.value, replace: true });
+        }
+        code.value = "";
+        saved = { ...saved, key_set: d.key_set };
+        keyChip.textContent = d.own_key_file ? "your key file (Advanced)" : "set";
+        keyChip.classList.add("mcs-ok");
+        say("Key restored.", "ok");
+      } catch (e) {
+        say(`✗ Key not restored: ${e.message}`, "error");
+      }
+    }
+
+    root.addEventListener("input", e => {
+      if (e.target === code) return;
+      dirty = true;
+      buttons();
+    });
+    buttons();
+
+    async function load() {
+      try {
+        show(await operation("settings"));
+        // an existing ZFS or mounted-folder setup: show where its settings are
+        advanced.open = !f.nas_path.value && !!(f.zfs_dataset.value || f.storage_path.value);
+      } catch (e) {
+        say(`Couldn't load the settings: ${e.message}`, "error");
+        saveBtn.disabled = testBtn.disabled = true;
+      }
+      folders.replaceChildren(...(await libraryFolders()).map(p => el("option", { value: p })));
+    }
+
+    // a recovery code still on screen, or typed settings, shouldn't vanish with a stray click
+    return { root, load, keep: () => !recovery.hidden || dirty };
   }
 
   let modal = null;
@@ -120,6 +326,9 @@
 
   async function openModal() {
     if (modal) return;
+    let ready = false, running = false;
+    const form = buildForm(ok => { ready = ok; enable(); });
+    const enable = () => buttons.forEach(b => { b.disabled = running || !ready; });
     const statusBox = el("div", { className: "mcs-status" }, "Loading…");
     const note = el("p", { className: "mcs-muted" });
     const buttons = ACTIONS.map(a => el("button", {
@@ -134,26 +343,33 @@
         }
       },
     }, a.label));
+    const pick = more => buttons.filter((_, i) => !!ACTIONS[i].more === more);
 
     async function refresh() {
       const st = await fetchStatus();
       if (!modal) return;
       renderStatus(statusBox, st);
-      const running = st && st.state === "running" && Date.now() / 1000 - (st.updated_at || 0) < 600;
-      buttons.forEach(b => { b.disabled = !!running; });
+      running = !!st && st.state === "running" && Date.now() / 1000 - (st.updated_at || 0) < 600;
+      enable();
     }
 
-    modal = el("div", { className: "mcs-overlay", onclick: e => { if (e.target === modal) closeModal(); } },
+    modal = el("div", { className: "mcs-overlay", onclick: e => { if (e.target === modal && !form.keep()) closeModal(); } },
       el("div", { className: "mcs-modal", role: "dialog", "aria-label": "Cold Storage" },
         el("div", { className: "mcs-header" },
           el("h3", null, "Cold Storage"),
           el("button", { className: "mcs-close", "aria-label": "Close", onclick: closeModal }, "×")),
-        el("div", { className: "mcs-actions" }, buttons),
+        form.root,
+        el("div", { className: "mcs-actions mcs-tasks" }, pick(false),
+          el("details", { className: "mcs-more" }, el("summary", null, "More"), el("div", { className: "mcs-row" }, pick(true)))),
         note, statusBox));
+    const opened = modal;
     document.addEventListener("keydown", function esc(e) {
-      if (e.key === "Escape") { document.removeEventListener("keydown", esc); closeModal(); }
+      if (modal !== opened) document.removeEventListener("keydown", esc);
+      else if (e.key === "Escape" && !form.keep()) closeModal();
     });
     document.body.append(modal);
+    enable();
+    form.load();
     await refresh();
     pollTimer = setInterval(refresh, 2000);
   }
@@ -170,7 +386,7 @@
   // navbar icon is drawn; without it the icon below opens the window.
   const HUB_ENTRY = {
     id: "coldstorage", label: "Cold Storage",
-    description: "Sync a library folder with the encrypted ZFS cold store",
+    description: "Keep a library folder on your NAS, encrypted",
     icon: NAV_ICON, open: openModal, navButtonId: "mcs-nav-btn", order: 70,
   };
   (window.MRStashHubQueue = window.MRStashHubQueue || []).push(HUB_ENTRY);
@@ -200,6 +416,21 @@
     } catch (e) {
       LOG("Nav button inject failed:", e);
     }
+  }
+
+  // Settings → Plugins: a button to the window instead of a list of settings.
+  if (PluginApi && PluginApi.patch) {
+    PluginApi.patch.instead("PluginSettings", function (props, ...rest) {
+      const Original = rest[rest.length - 1];
+      const React = PluginApi.React;
+      if (props.pluginID !== PLUGIN_ID) return React.createElement(Original, props);
+      return React.createElement("div", { className: "setting" },
+        React.createElement("div", null,
+          React.createElement("h3", null, "NAS, user, password and folder"),
+          React.createElement("div", { className: "sub-heading" }, "Set up in the Cold Storage window.")),
+        React.createElement("div", null,
+          React.createElement("button", { type: "button", className: "btn btn-primary mcs-setup-btn", onClick: openModal }, "Set up Cold Storage")));
+    });
   }
 
   setTimeout(injectNavButton, 800);
