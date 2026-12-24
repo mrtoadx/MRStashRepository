@@ -1,50 +1,71 @@
-# Template for creating Stash plugins source index
+# MRStash plugin repository
 
-This template allows you to create a new repository with a few clicks with preconfigured GitHub action to publish your plugins source index. 
-_This assumes you already know how to create plugins for Stash. If you don't, first read [this](https://docs.stashapp.cc/in-app-manual/plugins/#creating-plugins)._
+A plugin source for [Stash](https://github.com/stashapp/stash). Add it once and you can install and update all the MRStash plugins from Stash's own plugin manager.
 
-## How to use it?
+**Source URL:**
 
-1. Click **Use this template** > **Create a new repository**. 
-1. Choose a repository name and click **Create repository**.
-1. Open **Settings** and head to **Pages**.
-1. Under Build and deployment select the Source as GitHub Actions.
+```
+https://mrtoadx.github.io/MRStashRepository/main/index.yml
+```
 
-Now add your plugins to [plugins](/plugins) directory and they will be automatically published to the source index.
+## Install the plugins
 
-Source index URL: [`https://<your-username>.github.io/<repository-name>/main/index.yml`](https://<your-username>.github.io/<repository-name>/main/index.yml)
+1. In Stash, open **Settings → Plugins** and find **Available Plugins**.
+2. Click **Add source**. Give it a name (`MRStash`, for example), paste the source URL above and set a local path (`mrstash`, for example). The local path is the folder Stash keeps this source's plugins in.
+3. Open the new source, tick the plugins you want and click **Install**.
+4. Reload the page in your browser so the plugins' buttons appear.
 
-## Share your plugins
+If you install more than one, add **MRStashHub** as well: it puts them all behind a single button in the navbar.
 
-- [Create a new topic](https://discourse.stashapp.cc/t/-/33) for your plugin on the community forum.
-- [Add your source index to the list](https://discourse.stashapp.cc/t/-/122) on the Stash community forum.
+To update or remove plugins, use **Installed Plugins** on the same page: **Check for updates**, then **Update** or **Uninstall**.
 
-## License
-
-The default license is set to [AGPL-3.0](/LICENCE). Before publishing any plugins you can change it.
-## MRStash plugins
+## Available plugins
 
 | Plugin | What it does |
 |---|---|
-| MRStashHub | One MRStash logo button in the navbar; its menu opens the other plugins' windows, which then drop their own icons. Optional: without it each plugin keeps its icon. |
-| MRStashSanitize | Strips tag-like tokens from filenames, renames and tags; Folder Tags |
-| MRStashSourcerer | Fills scenes from their Civitai Collection Sync sidecars (preview, then apply); Folder Tags |
-| MRStashTranscode | H.264 to H.265 transcoding, codec badge on scene pages |
-| MRStashVRTagger | Audits the "Virtual Reality" tag |
-| MRStashDupManager | phash duplicate finder and review |
-| MRStashDeviceAuth | Headset pairing and authenticated stream proxy (sidecar) |
-| MRStashColdStorage | Cold storage for a library folder on a NAS (network path, user, password) or an encrypted ZFS dataset: encrypted, compressed, opaque names, two-way sync |
+| [MRStashHub](https://github.com/mrtoadx/MRStashHub) | One MRStash logo button in the navbar, with a menu that opens the other plugins' windows. Optional: without it, each plugin shows its own icon. |
+| [MRStashSanitize](https://github.com/mrtoadx/MRStashSanitize) | Finds tag-like words in filenames, removes them, renames the file and adds the matching Stash tags, after you review the changes. Can also tag everything in a library folder. |
+| [MRStashSourcerer](https://github.com/mrtoadx/MRStashSourcerer) | Downloads your Civitai collections into library folders and fills in scene details from Civitai, with a preview first. Can also tag everything in a library folder. |
+| [MRStashTranscode](https://github.com/mrtoadx/MRStashTranscode) | Converts H.264 scenes to H.265, one at a time or in a batch by tag. Adds a codec badge to scene pages. |
+| [MRStashVRTagger](https://github.com/mrtoadx/MRStashVRTagger) | Finds scenes that are missing the "Virtual Reality" tag or shouldn't have it. |
+| [MRStashDupManager](https://github.com/mrtoadx/MRStashDupManager) | Finds duplicate scenes by perceptual hash and shows them side by side, so you can keep the best copy. |
+| [MRStashDeviceAuth](https://github.com/mrtoadx/MRStashDeviceAuth) | Pairs VR headsets with Stash using a short code, and streams to them without giving them your API key. |
+| [MRStashColdStorage](https://github.com/mrtoadx/MRStashColdStorage) | Syncs a library folder with a NAS, compressed and encrypted, or with an encrypted ZFS dataset. |
 
-## Plugin sync
+### Extra setup
 
-The plugins in [plugins](/plugins) are copied from their own repos, listed in [plugins.txt](/plugins.txt). Don't edit them here: the next sync overwrites them.
+Every plugin except MRStashHub needs Python 3 where Stash runs. Some need a little more:
 
-- `./sync_plugins.sh` clones each repo and replaces `plugins/<name>` with its committed files.
-- `./sync_plugins.sh --local ~/dev` uses your local checkouts instead. Handy for testing before you push.
-- A repo that can't be cloned (not pushed yet, network trouble) prints a warning and keeps its last synced copy, so one missing repo doesn't stop the others syncing.
-- `.idea`, `.github`, `.gitignore` and `.gitattributes` are always left out. To leave out anything else, add it to the plugin repo's `.gitattributes` as `<path> export-ignore`.
+- **MRStashTranscode** needs `ffmpeg` and `ffprobe` on the PATH.
+- **MRStashDupManager** compares perceptual hashes, so generate those first: **Settings → Tasks → Generate**, with perceptual hashes (phash) enabled.
+- **MRStashDeviceAuth** needs the Python packages `flask`, `requests` and `pyyaml`, and port 9997 reachable from the headset. See its [install steps](https://github.com/mrtoadx/MRStashDeviceAuth#install) for Docker; skip the `git clone` step if you installed it from this source.
+- **MRStashColdStorage** asks for your NAS details in its window. The first save shows a recovery code once. Store it somewhere safe: a new Stash can't read the NAS without it.
 
-The deploy workflow runs the sync, commits any changes and redeploys. It runs daily, on manual dispatch, and on a `plugin-updated` repository dispatch. To sync as soon as a plugin is pushed, add this workflow to the plugin repo as `.github/workflows/notify-repository.yml`. It needs a `REPOSITORY_TOKEN` secret: a fine-grained PAT with **Contents: read & write** on MRStashRepository.
+## Maintaining this repository
+
+Each plugin lives in its own repo. [plugins.txt](plugins.txt) lists those repos, and [plugins/](plugins) holds copies of them. Don't edit the copies: the next sync overwrites them.
+
+### Add a plugin
+
+1. In the plugin's repo, put `<name>.yml` at the top level, with single-line `name:` and `version:` values and a `description:`. The filename becomes the plugin ID. Keep other `.yml` files out of the synced files, because the build lists every one it finds as a plugin.
+2. Push that repo to a URL that can be cloned without signing in.
+3. Add a line to `plugins.txt`: `<name> <git url> [branch or tag]`.
+4. Push to `main`. The workflow copies the plugin in and publishes it.
+
+If a plugin depends on others from this source, list them in its `.yml` as a comment: `# requires: MRStashHub`. Separate several with commas.
+
+To remove a plugin, delete both its line in `plugins.txt` and its `plugins/<name>` folder.
+
+### Publish an update
+
+Push the change to the plugin's own repo. The [deploy workflow](.github/workflows/deploy.yml) syncs every plugin, commits what changed, and publishes the index and plugin zips to GitHub Pages. It runs:
+
+- daily at 06:00 UTC;
+- when `plugins/`, `plugins.txt` or `sync_plugins.sh` changes on `main`;
+- when you start it from the Actions tab;
+- when a plugin repo sends a `plugin-updated` event.
+
+To publish as soon as a plugin is pushed, add this to the plugin's repo as `.github/workflows/notify-repository.yml`. It needs a `REPOSITORY_TOKEN` secret there: a fine-grained personal access token with **Contents: read and write** on MRStashRepository.
 
 ```yaml
 name: Notify plugin repository
@@ -59,3 +80,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.REPOSITORY_TOKEN }}
 ```
+
+### Sync and build locally
+
+```bash
+./sync_plugins.sh                # copy the plugins from their repos
+./sync_plugins.sh --local ~/dev  # or from checkouts in ~/dev/<name>
+bash build_site.sh _site/main    # build index.yml and the zips (needs zip)
+```
+
+- Only committed files are copied.
+- If a repo can't be cloned, the sync prints a warning and keeps the last copy.
+- `.idea`, `.github`, `.gitignore` and `.gitattributes` are left out. To leave out more, add `<path> export-ignore` to the plugin repo's `.gitattributes`.
+- The build replaces its output folder. Don't commit `_site`.
+
+## License
+
+[AGPL-3.0](LICENCE)
