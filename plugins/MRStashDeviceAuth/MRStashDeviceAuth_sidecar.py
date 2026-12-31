@@ -1,9 +1,21 @@
 #!/usr/bin/env python3
 """
-MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.14.0
+MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.15.0
 
 Flask HTTP server that runs inside the Stash Docker container on port 9997
 (configurable). Stash executes this via the plugin task system.
+
+Changelog v0.15.0
+-----------------
+- Start with Stash (task #1777): `MRStashDeviceAuth_sidecar.py --autostart`,
+  run by whatever starts Stash (the container's command, a service unit), starts
+  the sidecar without anyone opening the Stash UI. Stash itself has no startup
+  trigger for plugins. It finds Stash's address in config.yml / STASH_* instead
+  of the task's stdin, does nothing if the plugin is turned off in Stash, and
+  may run before Stash is up.
+- Two starts at the same moment (autostart and the UI's) can't leave two
+  sidecars or disturb each other's state: the port is claimed before anything
+  is read or written, and the one that doesn't get it exits.
 
 Changelog v0.14.0
 -----------------
@@ -237,6 +249,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Paths & constants
 # ---------------------------------------------------------------------------
+PLUGIN_ID         = "MRStashDeviceAuth"
 PLUGIN_DIR        = Path(__file__).parent.resolve()
 PAIRING_FILE      = PLUGIN_DIR / "pairing.json"
 LOG_FILE          = PLUGIN_DIR / "sidecar.log"
@@ -3361,6 +3374,102 @@ def _get_stash_base(stash_input: dict) -> str:
     return f"{scheme}://{host}:{port}"
 
 
+def _find_stash_config() -> Path:
+    """Stash's config.yml when Stash didn't tell us (--autostart)."""
+    for var in ("STASH_CONFIG", "STASH_CONFIG_FILE"):   # ours, Stash's own (set in its image)
+        if os.environ.get(var):
+            return Path(os.environ[var])
+    # Normally <config dir>/plugins/[<source>/]MRStashDeviceAuth
+    for folder in list(PLUGIN_DIR.parents)[:4]:
+        if (folder / "config.yml").is_file():
+            return folder / "config.yml"
+    return _default_stash_config_path()
+
+
+def _autostart_input():
+    """
+    What Stash would send a task on stdin, worked out from its config file, for
+    a start from outside Stash. None if the plugin is turned off in Stash.
+    """
+    path = _find_stash_config()
+    cfg = {}
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        cfg = loaded if isinstance(loaded, dict) else {}
+    except Exception as exc:
+        log.warning("Could not read Stash config %s: %s. Using the defaults.", path, exc)
+
+    plugins = cfg.get("plugins")
+    disabled = (plugins.get("disabled") if isinstance(plugins, dict) else None) or []
+    if PLUGIN_ID in disabled:
+        return None
+
+    # Same order as Stash: environment, then config file, then default.
+    try:
+        port = int(os.environ.get("STASH_PORT") or cfg.get("port") or 9999)
+    except (TypeError, ValueError):
+        port = 9999
+    cert = cfg.get("ssl_cert_path") or (path.parent / "stash.crt").is_file()
+    key  = cfg.get("ssl_key_path") or (path.parent / "stash.key").is_file()
+    return {"server_connection": {
+        "Scheme": "https" if cert and key else "http",
+        "Host":   os.environ.get("STASH_HOST") or cfg.get("host") or "0.0.0.0",
+        "Port":   port,
+        "Dir":    str(path.parent.absolute()),
+    }}
+
+
+def _wait_for_stash(timeout: float = 600) -> bool:
+    """Wait until Stash answers and its database is ready (we may start before it)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            data = _stash_gql("{ systemStatus { status } }", {}, timeout=5).get("data") or {}
+            if (data.get("systemStatus") or {}).get("status") == "OK":
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(2)
+
+
+def _resume_undo_windows() -> None:
+    """
+    Delete requests whose undo window was running when we stopped: auto-approve
+    them once it ends (at once if it already has), but not before Stash is up.
+    """
+    waiting = [a["id"] for a in list(actions.values())
+               if a["status"] == "pending" and a.get("undo_until_ts")]
+    if not waiting:
+        return
+    if not _wait_for_stash():
+        log.warning("Stash did not answer; delete requests waiting for auto-approve may fail.")
+    for action_id in waiting:
+        a = actions.get(action_id)
+        if a and a["status"] == "pending":
+            _schedule_after_undo_window(action_id, a["undo_until_ts"] - time.time())
+
+
+def _claim_port(port: int):
+    """
+    The listening server, or None if another process has the port. Done before
+    any state is touched, so of two sidecars started together one just exits.
+    """
+    from werkzeug.serving import ThreadedWSGIServer
+    # On Windows SO_REUSEADDR would let two processes listen on one port.
+    ThreadedWSGIServer.allow_reuse_address = sys.platform != "win32"
+    try:
+        return ThreadedWSGIServer("0.0.0.0", port, app)
+    except (OSError, SystemExit) as exc:   # werkzeug exits when the address is in use
+        body = _health(port)
+        if body is not None:
+            log.info("Another sidecar (PID %s) already has :%d. Exiting.", body.get("pid", "?"), port)
+        else:
+            log.error("FAILED to bind port %d: %s", port, exc)
+        return None
+
+
 def _spawn_detached_child(stash_input: dict) -> None:
     """
     Re-launch this script as a fully detached background process that will
@@ -3420,10 +3529,11 @@ def main():
         ))
         log.addHandler(file_handler)
     else:
-        # Initial invocation from Stash: read the one-shot JSON config off stdin.
+        # Initial invocation. From Stash: read the one-shot JSON config off stdin.
+        autostart = "--autostart" in sys.argv
         try:
             stash_input_fd = sys.stdin.fileno()
-            raw = os.read(stash_input_fd, 65536)
+            raw = b"" if autostart else os.read(stash_input_fd, 65536)
             stash_input = json.loads(raw) if raw.strip() else {}
         except Exception:
             stash_input = {}
@@ -3431,6 +3541,12 @@ def main():
             devnull = open(os.devnull, 'r')
             os.dup2(devnull.fileno(), 0)
             sys.stdin = devnull
+
+        if autostart:            # started next to Stash, not by it
+            stash_input = _autostart_input()
+            if stash_input is None:
+                log.info("The plugin is turned off in Stash. Not starting the sidecar.")
+                sys.exit(0)
 
         if _check_already_running(_get_port(stash_input)):
             sys.exit(0)
@@ -3441,6 +3557,17 @@ def main():
         sys.exit(0)
 
     # --- Everything below this point runs only inside the detached child ---
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: sys.exit(0))
+
+    port = _get_port(stash_input)
+    server = _claim_port(port)
+    if server is None:
+        sys.exit(1)
+    _write_pid()
+    atexit.register(_remove_pid)
+    log.info("Starting MRStashDeviceAuth sidecar on :%d (PID %d)", port, os.getpid())
 
     STASH_BASE = _get_stash_base(stash_input)
     STASH_GRAPHQL_URL = f"{STASH_BASE}/graphql"
@@ -3461,24 +3588,9 @@ def main():
     log.info("Loaded %d device(s), %d action(s) (%d pending)", len(devices), len(actions),
              sum(1 for a in actions.values() if a["status"] == "pending"))
     log.info("Settings: %s", ", ".join(f"{k}={'on' if v else 'off'}" for k, v in settings.items()))
-    # Delete requests whose undo window was running when we stopped: auto-approve them
-    # once it ends (at once if it already has).
-    for a in list(actions.values()):
-        if a["status"] == "pending" and a.get("undo_until_ts"):
-            _schedule_after_undo_window(a["id"], a["undo_until_ts"] - time.time())
-
-    port = _get_port(stash_input)
-    log.info("Starting MRStashDeviceAuth sidecar on :%d (PID %d)", port, os.getpid())
-
-    _write_pid()
-    atexit.register(_remove_pid)
-
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: sys.exit(0))
+    threading.Thread(target=_resume_undo_windows, daemon=True, name="resume-undo").start()
 
     try:
-        from werkzeug.serving import make_server
-        server = make_server("0.0.0.0", port, app, threaded=True)
         log.info("Sidecar listening on %s:%d (version %s, code %s)",
                  *server.server_address, PLUGIN_VERSION, CODE_HASH)
         threading.Thread(target=_watch_for_update, args=(server,), daemon=True,
@@ -3489,9 +3601,6 @@ def main():
             log.info("Sidecar PID %d handing over to the updated code.", os.getpid())
             _spawn_detached_child(stash_input)
             return
-    except OSError as exc:
-        log.error("FAILED to bind port %d: %s", port, exc)
-        raise
     except SystemExit:
         log.info("Sidecar PID %d shutting down.", os.getpid())
         raise

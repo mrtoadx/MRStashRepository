@@ -9,6 +9,14 @@ python3 -m unittest discover -s tests
 and cancellable with auto-approve on, run after the window, skipped by an admin's
 approve, bad values refused).
 
+`tests/test_self_approval.py` covers the flow in [self-approval.md](self-approval.md)
+(pair, approve with the admin secret, fetch the token, revoke; nothing but the secret
+approves; the raw API key is in none of the answers).
+
+`tests/test_autostart.py` covers `--autostart` (address from `config.yml` and `STASH_*`, plugin turned
+off, Stash not up yet) and runs real sidecar processes to check that simultaneous starts leave exactly
+one. Those need Linux and a free port 9997, and are skipped otherwise.
+
 `tests/test_sourcerer_tools.py` fakes Stash and covers the Sourcerer allowlist
 (sync tasks run, the import and unknown arguments are refused, which report files
 can be read), Sourcerer's folder rules, the Civitai key endpoint (saved/cleared and

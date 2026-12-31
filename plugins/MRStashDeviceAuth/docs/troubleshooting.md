@@ -6,6 +6,12 @@ docker exec -it stash python3 /root/.stash/plugins/MRStashDeviceAuth/MRStashDevi
 ```
 Watch for import errors — usually a missing pip package.
 
+**Sidecar is off after a restart until someone opens Stash**
+
+Set up [Start with Stash](../README.md#start-with-stash). If you have, look for `[MRStashDeviceAuth]`
+lines in `docker logs stash`: a missing Python package or a plugin turned off in Stash is named there.
+Errors after "Detached process launched" are in `sidecar.log`, next to the script.
+
 **Port 9997 refused from headset**
 - Confirm `- "9997:9997"` is in your compose `ports:`.
 - Confirm the Pi's firewall allows TCP 9997 (`ufw allow 9997` if using ufw).

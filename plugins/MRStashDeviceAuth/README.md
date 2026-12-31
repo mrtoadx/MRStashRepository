@@ -21,12 +21,15 @@ In this README:
 
 - [Architecture](#architecture)
 - [Install](#install)
+- [Start with Stash](#start-with-stash)
 - [Update](#update)
 - [Pairing a device (Meta Quest)](#pairing-a-device-meta-quest)
 
 Topic guides in [`docs/`](docs/):
 
 - [Approving from your phone (MR Stash for iPhone)](docs/phone-approvals.md)
+- [Pairing without a browser, after a credential login](docs/self-approval.md):
+  the client flow for the MR Stash apps
 - [Unity 6 Integration](docs/unity-integration.md): GraphQL metadata, video
   stream, seeking and supported formats
 - [Sidecar endpoints quick reference](docs/endpoints.md)
@@ -85,7 +88,7 @@ docker exec stash pip3 install flask requests pyyaml --break-system-packages
 ### 3. Expose port 9997 in your compose file
 
 Add `- "9997:9997"` to the `ports:` section of your Stash service.
-See `docker-compose.example.yml` for a complete example.
+While you are there, add the `command:` from [Start with Stash](#start-with-stash).
 
 Restart the container:
 ```bash
@@ -98,6 +101,61 @@ Settings → Plugins → **Reload plugins**
 
 The **Device Auth** page will appear in the sidebar. Navigate to it — the
 sidecar starts automatically.
+
+From then on the open Stash page starts the sidecar whenever it isn't running. After a
+restart of Stash nothing does, until somebody opens that page, unless you set up the next section.
+
+---
+
+## Start with Stash
+
+Stash can't run a plugin when it starts: plugins run from a task, from a change to a scene,
+tag and so on, or in the open web page (checked in the source of v0.32.0 and the December 2026
+development version). So whatever starts Stash has to start the sidecar too. It is one setting,
+made once; plugin updates don't touch it.
+
+**Docker compose.** Add this to the Stash service, then run `docker compose up -d stash`:
+
+```yaml
+    command:
+      - sh
+      - -c
+      - |
+        python3 -c "import flask, requests, yaml, PIL" || pip3 install -q --retries 1 --timeout 10 --break-system-packages flask requests pyyaml pillow
+        python3 "$$(find /root/.stash/plugins -name MRStashDeviceAuth_sidecar.py | head -n 1)" --autostart </dev/null
+        exec stash
+```
+
+- It finds the plugin wherever Stash installed it below `plugins/`. If your plugins are somewhere
+  else, change that path. Keep the double `$$`: compose turns it into a single `$`.
+- Stash starts even if the plugin or a Python package is missing.
+- The first line installs the Python packages when they are missing, which they are each time the
+  container is recreated (an image update, for example). It needs the internet then; without it
+  Stash still starts, a few seconds later, but the sidecar doesn't. To avoid that, build your own
+  image: `FROM stashapp/stash` and
+  `RUN pip3 install --break-system-packages flask requests pyyaml pillow`.
+- Pillow only makes thumbnails smaller. If it won't install (32-bit ARM), drop `PIL` and `pillow`
+  from the line.
+- This is for the official `stashapp/stash` image. An image with its own entrypoint needs the
+  `python3` line in its own startup script instead; don't replace its command.
+
+**Stash as a systemd service** (not tested). Run `systemctl edit stash` and use your own path:
+
+```ini
+[Service]
+ExecStartPost=-/usr/bin/python3 /home/me/.stash/plugins/MRStashDeviceAuth/MRStashDeviceAuth_sidecar.py --autostart
+```
+
+**Windows** (not tested). Have the Task Scheduler run
+`python MRStashDeviceAuth_sidecar.py --autostart` at log on, with the script's full path.
+
+To check it, restart Stash, leave its page closed and open `http://<server>:9997/health`.
+
+`--autostart` (0.15.0) reads Stash's address from `config.yml` and the `STASH_*` variables, and
+does nothing if the plugin is turned off in Stash. Older versions ignore the option and
+start with the defaults (port 9999, `/root/.stash/config.yml`), so the compose setting works with
+them too. It never makes a second sidecar: the Stash page and the **Start Sidecar** task see the
+running one, and if two start at the same moment, the one that doesn't get the port exits.
 
 ---
 
@@ -134,6 +192,9 @@ until you trigger **Start Sidecar** manually, which replaces the old process.
 
 To approve pairing requests from the MR Stash iPhone app or the phone's
 browser, see [Approving from your phone](docs/phone-approvals.md).
+
+A client that is already signed in to Stash can approve its own pairing; see
+[Pairing without a browser](docs/self-approval.md).
 
 Next: [Unity 6 Integration](docs/unity-integration.md) for using the token,
 and the [endpoint reference](docs/endpoints.md).

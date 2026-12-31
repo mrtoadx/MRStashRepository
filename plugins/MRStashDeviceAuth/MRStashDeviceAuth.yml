@@ -1,6 +1,6 @@
 name: MRStashDeviceAuth
 description: VR headset device pairing and authenticated stream proxy for Stash. Pairs headsets via a short-lived numeric code, issues UUID device tokens, and proxies both GraphQL and video streams so your API key never leaves the server.
-version: 0.14.0
+version: 0.15.0
 url: https://github.com/kroecks/MRStashDeviceAuth
 
 exec:
@@ -8,7 +8,7 @@ exec:
 
 tasks:
   - name: Start Sidecar
-    description: Start the MRStashDeviceAuth sidecar HTTP server on port 9997. The UI plugin triggers this automatically — only use this for manual restarts.
+    description: Start the MRStashDeviceAuth sidecar HTTP server on port 9997. The Stash web page triggers this automatically while it is open. To start the sidecar together with Stash, see "Start with Stash" in the README.
     execArgs:
       - "{pluginDir}/MRStashDeviceAuth_sidecar.py"
     defaultArgs:
