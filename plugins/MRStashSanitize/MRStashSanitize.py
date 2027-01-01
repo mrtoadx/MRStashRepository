@@ -42,6 +42,26 @@ def graphql_query(url, apikey, query, variables=None):
         sys.exit(1)
 
 
+class ApplyError(Exception):
+    """One scene's change didn't go through; the message is for the user."""
+
+
+def graphql_data(url, apikey, query, variables=None):
+    """Like graphql_query, but any error (also one Stash reports in a 200 answer) raises ApplyError."""
+    try:
+        res = graphql_query(url, apikey, query, variables)
+    except SystemExit:
+        raise ApplyError("Stash didn't accept the request or doesn't answer")
+    if res.get("errors"):
+        raise ApplyError(str(res["errors"][0].get("message")))
+    return res.get("data") or {}
+
+
+def library_roots(url, apikey):
+    d = graphql_data(url, apikey, "query { configuration { general { stashes { path } } } }")
+    return [s["path"] for s in d["configuration"]["general"]["stashes"]]
+
+
 def get_all_tags(url, apikey):
     """Return {tag_name_lower: {id, name}} for every tag in Stash."""
     res = graphql_query(url, apikey, """
@@ -101,28 +121,42 @@ def get_scenes_paginated(url, apikey, page=1, per_page=100):
     return d.get("count", 0), d.get("scenes", [])
 
 
-def update_scene(url, apikey, scene_id, new_title, tag_ids):
-    """Update scene title and tags via GraphQL."""
-    res = graphql_query(url, apikey, """
+def get_scene(url, apikey, scene_id):
+    return graphql_data(url, apikey, """
+    query FindScene($id: ID) {
+      findScene(id: $id) { id title studio { id } tags { id } files { id path } }
+    }
+    """, {"id": scene_id}).get("findScene")
+
+
+def update_title(url, apikey, scene_id, title):
+    graphql_data(url, apikey, """
     mutation SceneUpdate($input: SceneUpdateInput!) {
       sceneUpdate(input: $input) { id }
     }
-    """, {"input": {"id": scene_id, "title": new_title, "tag_ids": tag_ids}})
-    return res.get("data", {}).get("sceneUpdate")
+    """, {"input": {"id": scene_id, "title": title}})
+
+
+def add_tags(url, apikey, scene_id, tag_ids):
+    """Add tags; whatever else is on the scene stays."""
+    graphql_data(url, apikey, """
+    mutation AddTags($input: BulkSceneUpdateInput!) {
+      bulkSceneUpdate(input: $input) { id }
+    }
+    """, {"input": {"ids": [scene_id], "tag_ids": {"ids": tag_ids, "mode": "ADD"}}})
 
 
 def move_file(url, apikey, file_id, new_path):
-    """Use Stash's moveFiles mutation to rename/move a file."""
+    """Use Stash's moveFiles mutation to rename/move a file. Raises ApplyError if it didn't move."""
     dest_folder   = os.path.dirname(new_path)
     dest_basename = os.path.basename(new_path)
-
-    log.warning("move_file asset dest_folder=%s dest_basename=%s new_path=%s", dest_folder, dest_basename, new_path)
-    res = graphql_query(url, apikey, """
+    data = graphql_data(url, apikey, """
     mutation MoveFiles($input: MoveFilesInput!) {
       moveFiles(input: $input)
     }
     """, {"input": {"ids": [file_id], "destination_folder": dest_folder, "destination_basename": dest_basename}})
-    return res.get("data", {}).get("moveFiles", False)
+    if not data.get("moveFiles"):
+        raise ApplyError("Stash didn't move the file")
 
 
 # ── Studio folder naming ───────────────────────────────────────────────────────
@@ -134,9 +168,36 @@ def studio_to_folder_name(studio_name):
     """
     if not studio_name:
         return ""
+    # The name becomes one folder: no separators, no characters Windows or SMB refuse, no leading or trailing dots.
+    studio_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', ' ', studio_name)
     parts = re.split(r'[\s_\-]+', studio_name)
-    return "".join(p[:1].upper() + p[1:] for p in parts if p)
+    return "".join(p[:1].upper() + p[1:] for p in parts if p).strip(".")
 
+
+def library_root_of(path, roots):
+    """The most specific library folder containing path, or None."""
+    hits = [r.rstrip("/\\") for r in roots if path_is_under(path, r)]
+    return max(hits, key=len) if hits else None
+
+
+def studio_dest_dir(file_dir, studio_folder, root):
+    """
+    The studio folder next to the file's folder, but never outside the library:
+    /data/a/x.mp4 in library /data/a goes to /data/a/Studio, not /data/Studio.
+    Without a known library root the file stays in its folder.
+    """
+    if not root:
+        return file_dir
+    grandparent = os.path.dirname(file_dir)
+    return os.path.join(grandparent if path_is_under(grandparent, root) else root, studio_folder)
+
+
+def strip_file_ext(title, path):
+    """Drop the file's own extension from the end of a title."""
+    ext = os.path.splitext(path)[1]
+    if ext and title.lower().endswith(ext.lower()):
+        return title[:-len(ext)].rstrip()
+    return title
 
 # ── Poor-directory detection ───────────────────────────────────────────────────
 
@@ -432,6 +493,7 @@ def task_scan(url, apikey):
     my_cfg = plugins_cfg.get("MRStashSanitize", {})
     strip_unmatched = str(my_cfg.get("strip_unmatched_sigils", "true")).lower() not in ("false", "0", "no", "off")
     print(f"strip_unmatched_sigils={strip_unmatched}", flush=True)
+    roots = library_roots(url, apikey)
 
     # Load all tags once; reused for token matching and MissingStudio check
     _write_status({"status": "running", "message": "Loading tags...", "progress": 2})
@@ -537,7 +599,8 @@ def task_scan(url, apikey):
         # fall back to token-stripping the original stem.
         title_meta = scene.get("title")
         year_meta  = year_from_scene(scene)
-        metadata_stem = build_metadata_stem(studio_name, title_meta, year_meta)
+        # Older versions wrote "name.mp4" as the title; don't make that "name.mp4.mp4".
+        metadata_stem = build_metadata_stem(studio_name, strip_file_ext(title_meta or "", path), year_meta)
 
         # Tokens removed from the fallback stem (matched tags + optionally
         # unmatched sigils). Bracket groups are already gone from
@@ -591,8 +654,7 @@ def task_scan(url, apikey):
         # Compute new_path (may be updated further in apply if user adjusts stem)
         if has_filename_changes or needs_dir_fix:
             if studio_folder and dir_class != "ok":
-                grandparent = os.path.dirname(file_dirname)
-                dest_dir    = os.path.join(grandparent, studio_folder)
+                dest_dir    = studio_dest_dir(file_dirname, studio_folder, library_root_of(path, roots))
             else:
                 dest_dir    = file_dirname
             new_path = os.path.join(dest_dir, new_stem + ext)
@@ -601,7 +663,8 @@ def task_scan(url, apikey):
 
         pending.append({
             "scene_id":              scene["id"],
-            "scene_title":           scene.get("title") or basename_orig,
+            "scene_title":           scene.get("title") or basename_orig,   # for display; "title" is the real one
+            "title":                 scene.get("title") or "",
             "file_id":               file["id"],
             "original_path":         path,
             "new_path":              new_path,
@@ -644,10 +707,72 @@ def task_scan(url, apikey):
 
 # ── Apply task ────────────────────────────────────────────────────────────────
 
+def new_title_for(item, current_title, new_stem, fill_blank):
+    """
+    The title to write, or None to leave it alone.
+
+    Titles that the file name was made from stay as they are, and so does one changed since the scan. A blank title
+    stays blank unless the user opted in. An extension never ends up in a title.
+    """
+    current = current_title or ""
+    if not current:
+        return (strip_file_ext(new_stem, item["original_path"]) or None) if fill_blank else None
+    if item.get("rename_source") == "metadata":
+        return None
+    if current != item.get("title", item.get("scene_title")):
+        return None
+    strip_from_title = list(item.get("matched_tokens", []))
+    if item.get("stripped_unmatched"):
+        strip_from_title.extend(item.get("unmatched_tokens", []))
+    title = BRACKET_GROUP_RE.sub(' ', current)       # also bracketed [ ... ] groups
+    for tok in strip_from_title:
+        title = re.sub(re.escape(tok["raw"]), '', title, flags=re.IGNORECASE)
+    title = strip_tag_affixes(re.sub(r'\s+', ' ', title).strip())
+    title = strip_file_ext(title, item["original_path"])
+    return title if title and title != current else None
+
+
+def apply_item(url, apikey, item, roots, fill_blank):
+    """Apply one pending row. Raises ApplyError, before title and tags are touched, if the file didn't move."""
+    sid       = item["scene_id"]
+    orig_path = item["original_path"]
+    orig_dir  = os.path.dirname(orig_path)
+    ext       = os.path.splitext(orig_path)[1]
+    stem      = item["new_stem"]
+
+    scene = get_scene(url, apikey, sid)
+    if not scene:
+        raise ApplyError("The scene is gone from Stash")
+    current = next((f["path"] for f in scene["files"] if str(f["id"]) == str(item["file_id"])), None)
+
+    dest_dir = orig_dir
+    if item.get("studio_folder") and item.get("dir_class", "ok") != "ok":
+        dest_dir = studio_dest_dir(orig_dir, item["studio_folder"], library_root_of(orig_path, roots))
+    new_path = os.path.join(dest_dir, stem + ext)
+
+    if current != new_path:                     # equal: an earlier try moved it, only title and tags are left
+        if current != orig_path:
+            raise ApplyError("The file was moved or replaced since the scan. Scan again.")
+        move_file(url, apikey, item["file_id"], new_path)
+
+    title = new_title_for(item, scene.get("title"), stem, fill_blank)
+    if title:
+        update_title(url, apikey, sid, title)
+    tag_ids = [t["tag_id"] for t in item.get("tags_to_add", [])]
+    if item.get("needs_missing_studio") and item.get("missing_studio_tag_id") and not scene.get("studio"):
+        tag_ids.append(item["missing_studio_tag_id"])
+    have = {t["id"] for t in scene.get("tags", [])}
+    tag_ids = [t for t in dict.fromkeys(tag_ids) if t not in have]
+    if tag_ids:
+        add_tags(url, apikey, sid, tag_ids)
+    return new_path
+
+
 def task_apply(url, apikey, args):
     """
     Apply a subset of the pending changes.
     args["scene_ids"] = comma-separated IDs  OR  "all"
+    Rows that fail stay in the report, with "last_error".
     """
     scene_ids_arg = str(args.get("scene_ids", "all")).strip()
 
@@ -670,74 +795,34 @@ def task_apply(url, apikey, args):
         ids_set  = set(scene_ids_arg.split(","))
         to_apply = [p for p in pending if str(p["scene_id"]) in ids_set]
 
+    cfg = graphql_query(url, apikey, "query { configuration { plugins } }")
+    my_cfg = (((cfg.get("data") or {}).get("configuration") or {}).get("plugins") or {}).get("MRStashSanitize") or {}
+    fill_blank = str(my_cfg.get("fill_blank_titles", "false")).lower() in ("true", "1", "yes", "on")
+
     print(f"Applying {len(to_apply)} changes…", flush=True)
-    done, errors = 0, 0
-
-    for item in to_apply:
-        sid = item["scene_id"]
-        try:
-            # ── Determine effective destination path ──────────────────────────
-            orig_path    = item["original_path"]
-            orig_dir     = os.path.dirname(orig_path)
-            ext          = os.path.splitext(os.path.basename(orig_path))[1]
-            effective_stem = item["new_stem"]
-
-            studio_folder = item.get("studio_folder")
-            dir_class     = item.get("dir_class", "ok")
-
-            if studio_folder and dir_class != "ok":
-                grandparent = os.path.dirname(orig_dir)
-                dest_dir    = os.path.join(grandparent, studio_folder)
-            else:
-                dest_dir    = orig_dir
-
-            new_path = os.path.join(dest_dir, effective_stem + ext)
-
-            # ── Move file if path changed ─────────────────────────────────────
-            if orig_path != new_path:
-                ok = move_file(url, apikey, item["file_id"], new_path)
-                if not ok:
-                    print(f"  WARNING: moveFiles returned false for scene {sid}", flush=True)
-
-            # ── Update title ──────────────────────────────────────────────────
-            # When the rename came from existing metadata, the scene title is
-            # already correct — leave it intact. Only strip tag-tokens out of
-            # the title when we derived the name from the filename tokens.
-            original_title = item.get("scene_title", "")
-            if item.get("rename_source") == "metadata":
-                new_title = original_title
-            else:
-                new_title = original_title
-                strip_from_title = list(item.get("matched_tokens", []))
-                if item.get("stripped_unmatched"):
-                    strip_from_title.extend(item.get("unmatched_tokens", []))
-                # Also strip bracketed [ ... ] groups from the title.
-                new_title = BRACKET_GROUP_RE.sub(' ', new_title)
-                for tok in strip_from_title:
-                    new_title = re.sub(re.escape(tok["raw"]), '', new_title, flags=re.IGNORECASE)
-                new_title = re.sub(r'\s+', ' ', new_title).strip()
-                new_title = strip_tag_affixes(new_title)
-            if not new_title:
-                new_title = effective_stem
-
-            all_tag_ids = item.get("all_tag_ids", [])
-            update_scene(url, apikey, sid, new_title, all_tag_ids)
-
-            done += 1
-            print(f"  ✓ Scene {sid}: {os.path.basename(orig_path)} → {os.path.basename(new_path)}", flush=True)
-        except Exception as e:
-            errors += 1
-            print(f"  ✗ Scene {sid}: {e}", flush=True)
-
-    applied_ids = {item["scene_id"] for item in to_apply}
-    report["pending"] = [p for p in pending if p["scene_id"] not in applied_ids]
-    report["last_apply"] = {
-        "done":      done,
-        "errors":    errors,
-        "timestamp": int(time.time()),
-    }
-    _write_report(report)
-    print(f"Apply complete: {done} done, {errors} errors.", flush=True)
+    applied, errors = set(), 0
+    try:
+        roots = library_roots(url, apikey)
+        for item in to_apply:
+            sid = item["scene_id"]
+            try:
+                new_path = apply_item(url, apikey, item, roots, fill_blank)
+                applied.add(sid)
+                print(f"  ✓ Scene {sid}: {os.path.basename(item['original_path'])} → {os.path.basename(new_path)}", flush=True)
+            except Exception as e:
+                errors += 1
+                item["last_error"] = str(e)
+                log.warning("Scene %s wasn't changed: %s", sid, e)
+                print(f"  ✗ Scene {sid}: {e}", flush=True)
+    finally:
+        report["pending"] = [p for p in pending if p["scene_id"] not in applied]
+        report["last_apply"] = {
+            "done":      len(applied),
+            "errors":    errors,
+            "timestamp": int(time.time()),
+        }
+        _write_report(report)
+    print(f"Apply complete: {len(applied)} done, {errors} errors.", flush=True)
 
 
 def _write_status(data):
@@ -880,6 +965,13 @@ def main():
         task_name = input_data.get("task", {}).get("name", "")
 
     plugin_args = raw_args if isinstance(raw_args, dict) else {}
+
+    import organize_tasks
+    if organize_tasks.handles(task_name):
+        # Operations answer as JSON on stdout, so nothing else may be printed here.
+        headers = {"ApiKey": apikey} if apikey else {"Cookie": SESSION_COOKIE} if SESSION_COOKIE else {}
+        config_dir = server_connection.get("Dir") or os.path.dirname(os.path.dirname(PLUGIN_DIR))
+        sys.exit(organize_tasks.main(task_name, url, headers, config_dir, ASSETS_DIR, plugin_args))
 
     hook_ctx = plugin_args.get("hookContext")
     if isinstance(hook_ctx, dict):

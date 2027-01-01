@@ -79,19 +79,33 @@
   function basename(p) { return p.split(/[\\/]/).pop(); }
   function dirname(p)  { const parts = p.split(/[\\/]/); parts.pop(); return parts.join("/"); }
 
-  function studioToFolderName(studioName) {
-    if (!studioName) return "";
-    return studioName
-      .split(/[\s_\-]+/)
-      .filter(Boolean)
-      .map(w => w.charAt(0).toUpperCase() + w.slice(1))
-      .join("");
+  function isUnder(path, folder) {
+    const f = folder.replace(/[\\/]+$/, "");
+    return path === folder || path === f || (path.startsWith(f) && /[\\/]/.test(path.charAt(f.length)));
   }
 
-  function applyStudioFolder(currentPath, studioFolder) {
-    const grandparent = dirname(dirname(currentPath));
-    const file = basename(currentPath);
-    return grandparent + "/" + studioFolder + "/" + file;
+  // The most specific library folder containing path, or null.
+  function libraryRootOf(path, roots) {
+    const hits = roots.map(r => r.replace(/[\\/]+$/, "")).filter(r => isUnder(path, r));
+    return hits.length ? hits.reduce((a, b) => (b.length > a.length ? b : a)) : null;
+  }
+
+  // Same rule as studio_dest_dir in MRStashSanitize.py: the studio folder next to the
+  // file's folder, but never outside the library folder the file is in.
+  function studioDestDir(fileDir, studioFolder, root) {
+    if (root === null) return fileDir;
+    const grandparent = dirname(fileDir);
+    return (isUnder(grandparent, root) ? grandparent : root) + "/" + studioFolder;
+  }
+
+  function fileExt(path) {
+    const b = basename(path);
+    return b.lastIndexOf(".") > 0 ? b.slice(b.lastIndexOf(".")) : "";
+  }
+
+  function stripFileExt(title, path) {
+    const ext = fileExt(path);
+    return ext && title.toLowerCase().endsWith(ext.toLowerCase()) ? title.slice(0, -ext.length).trimEnd() : title;
   }
 
   function titleToStem(title) {
@@ -99,6 +113,19 @@
       .replace(/[/\\:*?"<>|]/g, "")
       .replace(/\s+/g, " ")
       .trim();
+  }
+
+  // The title to write, or null to leave it alone (new_title_for in MRStashSanitize.py).
+  function newTitleFor(item, currentTitle, newStem, fillBlank) {
+    const current = currentTitle || "";
+    if (!current) return fillBlank ? (stripFileExt(newStem, item.original_path) || null) : null;
+    if (item.rename_source === "metadata") return null;
+    if (current !== (item.title !== undefined ? item.title : item.scene_title)) return null;
+    let t = current.replace(/\[[^\[\]]*\]/g, " ");
+    const toks = [...(item.matched_tokens || []), ...(item.stripped_unmatched ? item.unmatched_tokens || [] : [])];
+    for (const tok of toks) t = t.replace(new RegExp(tok.raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "");
+    t = stripFileExt(t.replace(/\s+/g, " ").trim().replace(/^[_\-#\s]+|[_\-#\s]+$/g, ""), item.original_path);
+    return t && t !== current ? t : null;
   }
 
   // ── dir_class helpers ─────────────────────────────────────────────────────────
@@ -202,7 +229,7 @@
     const displayStem = overrideStem !== undefined ? overrideStem : item.new_stem;
 
     function handleUseTitle() {
-      const stem = titleToStem(item.scene_title || "");
+      const stem = titleToStem(stripFileExt(item.scene_title || "", item.original_path));
       if (stem) onChangeStem(stem);
     }
 
@@ -286,7 +313,7 @@
 
   // ── Single scene row ──────────────────────────────────────────────────────────
 
-  function SceneRow({ item, selected, onToggle, onApplyOne, overrideStem, onChangeStem, studioEnabled, onToggleStudio }) {
+  function SceneRow({ item, selected, onToggle, onApplyOne, overrideStem, onChangeStem, studioEnabled, onToggleStudio, error }) {
     const [applying, setApplying]         = useState(false);
     const [applyDone, setApplyDone]       = useState(false);
     const [applyErr, setApplyErr]         = useState("");
@@ -395,7 +422,7 @@
             )
           ),
 
-        applyErr && ce("div", { className: "ss-row-err" }, applyErr)
+        (applyErr || error) && ce("div", { className: "ss-row-err" }, "Not applied: " + (applyErr || error))
       ),
 
       // Per-row actions
@@ -432,6 +459,8 @@
     const [filter, setFilter]             = useState("all");
     const [search, setSearch]             = useState("");
     const [appliedIds, setAppliedIds]     = useState(new Set());
+    const [rowErrors, setRowErrors]       = useState({});
+    const [fillBlank, setFillBlank]       = useState(false);
     const cancelRef = useRef(null);
     // Set once the user starts a scan, so a slow initial report load can't
     // overwrite the scan in progress (or a newer report) with stale data.
@@ -444,6 +473,7 @@
 
     useEffect(() => {
       document.body.style.overflow = "hidden";
+      loadPluginConfig().then(cfg => setFillBlank(/^(true|1|yes|on)$/i.test(String(cfg.fill_blank_titles)))).catch(() => {});
       fetchAssetJSON("sanitize_report.json").then(data => {
         if (scanStartedRef.current) return;
         if (data && data.status === "done" && data.pending && data.pending.length > 0) {
@@ -483,6 +513,7 @@
       setExtraTags({});
       setStudioEnabled({});
       setAppliedIds(new Set());
+      setRowErrors({});
       setErrorMsg("");
       setApplyMsg("");
 
@@ -526,25 +557,7 @@
         const item = (report.pending || []).find(p => p.scene_id === sceneId);
         if (!item) return;
 
-        const origBase = basename(item.original_path);
-        const ext = origBase.includes(".") ? origBase.slice(origBase.lastIndexOf(".")) : "";
-        const overrideStem = payload.overrideStem;
-        const effectiveStem = (overrideStem !== undefined && overrideStem !== item.new_stem)
-          ? overrideStem
-          : item.new_stem;
-
-        // Determine destination folder
-        let destDir = dirname(item.original_path);
-        const dirClass = item.dir_class || "ok";
-        if (payload.studioEnabled && item.studio_folder && dirClass !== "ok") {
-          destDir = dirname(dirname(item.original_path)) + "/" + item.studio_folder;
-        }
-
-        const newPath = destDir + "/" + effectiveStem + ext;
-        const promoted = extraTags[sceneId] || [];
-        const allTagIds = [...new Set([...item.all_tag_ids, ...promoted])];
-
-        await applySingleScene(item, newPath, allTagIds);
+        await applySingleScene(item, payload.overrideStem, payload.studioEnabled, await libraryRoots());
         setAppliedIds(prev => new Set([...prev, sceneId]));
         setReport(prev => ({
           ...prev,
@@ -554,34 +567,48 @@
       }
     }
 
-    async function applySingleScene(item, newPath, allTagIds) {
-      if (item.original_path !== newPath) {
-        const destFolder   = dirname(newPath);
-        const destBasename = basename(newPath);
-        await gqlQuery(`
+    async function libraryRoots() {
+      const d = await gqlQuery(`query { configuration { general { stashes { path } } } }`);
+      return d.configuration.general.stashes.map(x => x.path);
+    }
+
+    // Applies one row. Throws, before title and tags are touched, if the file didn't move.
+    async function applySingleScene(item, overrideStem, useStudio, roots) {
+      const stem = overrideStem !== undefined ? overrideStem.trim() : item.new_stem;
+      if (!stem || /[\\/]/.test(stem) || stem === "." || stem === "..") throw new Error("That file name can't be used.");
+      const origDir = dirname(item.original_path);
+      const destDir = useStudio && item.studio_folder && (item.dir_class || "ok") !== "ok"
+        ? studioDestDir(origDir, item.studio_folder, libraryRootOf(item.original_path, roots))
+        : origDir;
+      const newPath = destDir + "/" + stem + fileExt(item.original_path);
+
+      // What the scene looks like now, not at the time of the scan.
+      const scene = (await gqlQuery(
+        `query S($id: ID) { findScene(id: $id) { title studio { id } files { id path } } }`, { id: item.scene_id })).findScene;
+      if (!scene) throw new Error("The scene is gone from Stash.");
+      const file = scene.files.find(f => f.id === item.file_id);
+      if (!file || file.path !== newPath) {       // equal: an earlier try moved it, only title and tags are left
+        if (!file || file.path !== item.original_path) throw new Error("The file was moved or replaced since the scan. Scan again.");
+        const d = await gqlQuery(`
           mutation MoveFiles($input: MoveFilesInput!) {
             moveFiles(input: $input)
           }
-        `, { input: { ids: [item.file_id], destination_folder: destFolder, destination_basename: destBasename } });
+        `, { input: { ids: [item.file_id], destination_folder: destDir, destination_basename: basename(newPath) } });
+        if (!d.moveFiles) throw new Error("Stash didn't move the file.");
       }
 
-      let newTitle = item.scene_title || "";
-      const tokensToStrip = [...(item.matched_tokens || [])];
-      if (item.stripped_unmatched) tokensToStrip.push(...(item.unmatched_tokens || []));
-      for (const tok of tokensToStrip) {
-        newTitle = newTitle.replace(new RegExp(escapeRegex(tok.raw), "gi"), "");
+      const title = newTitleFor(item, scene.title, stem, fillBlank);
+      if (title) {
+        await gqlQuery(`
+          mutation SceneUpdate($input: SceneUpdateInput!) {
+            sceneUpdate(input: $input) { id }
+          }
+        `, { input: { id: item.scene_id, title } });
       }
-      newTitle = newTitle.replace(/\s+/g, " ").trim() || basename(newPath).replace(/\.[^.]+$/, "");
-
-      await gqlQuery(`
-        mutation SceneUpdate($input: SceneUpdateInput!) {
-          sceneUpdate(input: $input) { id }
-        }
-      `, { input: { id: item.scene_id, title: newTitle, tag_ids: allTagIds } });
-    }
-
-    function escapeRegex(str) {
-      return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      // Added to the scene's tags, so tags given since the scan stay.
+      const tagIds = (item.tags_to_add || []).map(t => t.tag_id).concat(extraTags[item.scene_id] || []);
+      if (item.needs_missing_studio && item.missing_studio_tag_id && !scene.studio) tagIds.push(item.missing_studio_tag_id);
+      if (tagIds.length) await bulkSetTags(KINDS[0], [item.scene_id], [...new Set(tagIds)], "ADD");
     }
 
     // ── Bulk apply ────────────────────────────────────────────────────────────
@@ -593,39 +620,28 @@
       setErrorMsg("");
 
       const toApply = (report.pending || []).filter(p => selected.has(p.scene_id));
-      let done = 0, errors = 0;
+      const done = new Set(), errors = {};
+      let roots;
+      try { roots = await libraryRoots(); }
+      catch (e) { setPhase("review"); setApplyMsg(""); setErrorMsg("Couldn't read the library folders: " + e.message); return; }
 
       for (const item of toApply) {
         try {
-          const origBase = basename(item.original_path);
-          const ext = origBase.includes(".") ? origBase.slice(origBase.lastIndexOf(".")) : "";
-          const overrideStem = stemOverrides[item.scene_id];
-          const effectiveStem = (overrideStem !== undefined) ? overrideStem : item.new_stem;
-
-          const dirClass = item.dir_class || "ok";
-          let destDir = dirname(item.original_path);
-          if (studioEnabled[item.scene_id] && item.studio_folder && dirClass !== "ok") {
-            destDir = dirname(dirname(item.original_path)) + "/" + item.studio_folder;
-          }
-
-          const newPath = destDir + "/" + effectiveStem + ext;
-          const promoted = extraTags[item.scene_id] || [];
-          const allTagIds = [...new Set([...item.all_tag_ids, ...promoted])];
-          await applySingleScene(item, newPath, allTagIds);
-          done++;
+          await applySingleScene(item, stemOverrides[item.scene_id], studioEnabled[item.scene_id], roots);
+          done.add(item.scene_id);
         } catch (e) {
           WARN("Apply error for scene", item.scene_id, e);
-          errors++;
+          errors[item.scene_id] = e.message || "Apply failed";
         }
       }
 
-      setReport(prev => ({
-        ...prev,
-        pending: (prev.pending || []).filter(p => !selected.has(p.scene_id)),
-      }));
-      setSelected(new Set());
-      setApplyMsg(`Applied ${done} change${done !== 1 ? "s" : ""}${errors ? `, ${errors} errors` : ""}. Run a library scan to update Stash.`);
-      setPhase("done");
+      const failed = Object.keys(errors).length;
+      setRowErrors(errors);
+      setReport(prev => ({ ...prev, pending: (prev.pending || []).filter(p => !done.has(p.scene_id)) }));
+      setSelected(new Set(Object.keys(errors)));
+      setApplyMsg(`Applied ${done.size} change${done.size !== 1 ? "s" : ""}.`);
+      if (failed) setErrorMsg(`${failed} ${failed !== 1 ? "scenes weren't" : "scene wasn't"} changed and ${failed !== 1 ? "stay" : "stays"} in the list with the reason.`);
+      setPhase("review");
     }
 
     // ── Selection helpers ─────────────────────────────────────────────────────
@@ -757,7 +773,7 @@
         ),
 
         errorMsg && ce("div", { className: "ss-error-bar" }, errorMsg),
-        phase === "done" && applyMsg && ce("div", { className: "ss-success-bar" }, applyMsg),
+        phase === "review" && applyMsg && ce("div", { className: "ss-success-bar" }, applyMsg),
 
         // Review table
         (phase === "review" || phase === "applying" || phase === "done") && pending.length > 0 && ce("div", { className: "ss-review-section" },
@@ -806,6 +822,7 @@
                     onChangeStem: val => setStemOverrides(prev => ({ ...prev, [item.scene_id]: val })),
                     studioEnabled: studioEnabled[item.scene_id] || false,
                     onToggleStudio: () => toggleStudio(item.scene_id),
+                    error: rowErrors[item.scene_id] || item.last_error,
                   })
                 )
           )
@@ -828,6 +845,11 @@
                   onClick: handleApply,
                   disabled: selected.size === 0 || phase !== "review",
                 }, `Apply ${selected.size} Selected`),
+
+            ce("label", { className: "ss-select-all", title: "Off: scenes without a title stay without one." },
+              ce("input", { type: "checkbox", checked: fillBlank, onChange: () => setFillBlank(!fillBlank) }),
+              ce("span", null, "Fill blank titles from the file name")
+            ),
 
             ce("button", {
               className: "ss-btn ss-btn-secondary",
@@ -1391,13 +1413,25 @@
   // Tab strip shared by both modals; both stay mounted so switching keeps work.
   function ViewTabs({ view, onSwitch }) {
     return ce("div", { className: "ft-view-tabs" },
-      [["sanitize", "Filename Sanitizer"], ["folders", "Folder Tags"]].map(([key, label]) =>
+      [["sanitize", "Filename Sanitizer"], ["organize", "Organize"], ["folders", "Folder Tags"]].map(([key, label]) =>
         ce("button", {
           key, className: `ss-filter-btn ${view === key ? "ss-filter-active" : ""}`,
           onClick: () => onSwitch(key),
         }, label)
       )
     );
+  }
+
+  // The Organize tab is in MRStashSanitizeOrganize.js, which may load before or after this file.
+  let _organizeModal = null;
+  function organizeModal() {
+    if (!_organizeModal && window.MRStashSanitizeOrganize) {
+      _organizeModal = window.MRStashSanitizeOrganize({
+        React, gqlQuery, runPluginTask, fetchAssetJSON, useConfirm, basename, dirname, isUnder, sortFolders, fetchFolderByPath,
+        PLUGIN_ID, IconX, IconCheck, IconFolder, IconWarning, IconSpinner, IconScan, IconPlay,
+      });
+    }
+    return _organizeModal;
   }
 
   function RootModal({ onClose }) {
@@ -1407,6 +1441,7 @@
     const tabs = ce(ViewTabs, { view, onSwitch: switchView });
     return ce(React.Fragment, null,
       mounted.sanitize && ce(SanitizeModal, { onClose, hidden: view !== "sanitize", viewTabs: tabs }),
+      mounted.organize && organizeModal() && ce(organizeModal(), { onClose, hidden: view !== "organize", viewTabs: tabs }),
       mounted.folders  && ce(FolderTagModal, { onClose, hidden: view !== "folders", viewTabs: tabs })
     );
   }
@@ -1439,7 +1474,7 @@
   // menu and draws no navbar icon of its own. Without it, the icon below is used.
   (window.MRStashHubQueue = window.MRStashHubQueue || []).push({
     id: "sanitize", label: "Filename Sanitizer",
-    description: "Strip tag tokens from filenames, Folder Tags",
+    description: "Clean up file names, organize folders, Folder Tags",
     icon: NAV_ICON, open: openModal, navButtonId: "ss-nav-btn", order: 10,
   });
   window.addEventListener("mrstash-hub-ready", () => {
@@ -1460,7 +1495,7 @@
 
     const btn = document.createElement("button");
     btn.id = "ss-nav-btn";
-    btn.title = "Filename Sanitizer / Folder Tags";
+    btn.title = "Filename Sanitizer / Organize / Folder Tags";
     btn.innerHTML = NAV_ICON;
     btn.style.cssText = [
       "background:transparent","border:none","color:#aaa","cursor:pointer",

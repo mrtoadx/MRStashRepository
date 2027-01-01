@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """
-MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.15.0
+MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.16.0
 
 Flask HTTP server that runs inside the Stash Docker container on port 9997
 (configurable). Stash executes this via the plugin task system.
+
+Changelog v0.16.0
+-----------------
+- POST /actions/request-batch (admin secret): a plugin in the Stash page (MRStashReaper)
+  queues delete requests for many scenes. With auto-approve on it refuses until the page
+  confirms the user was told, then carries them out in the background.
+- GET /summary also says whether delete requests are auto-approved.
 
 Changelog v0.15.0
 -----------------
@@ -304,6 +311,7 @@ PLUGIN_VERSION = _plugin_version()
 ACTION_TYPES          = {"delete_scene", "update_scene"}
 ACTION_HISTORY_DAYS   = 30          # resolved actions older than this are pruned
 ACTION_REASON_MAX_LEN = 280
+ACTION_BATCH_MAX      = 200         # scenes per /actions/request-batch call
 ACTION_UNDO_MAX       = 60          # longest undo window a delete request may ask for (seconds)
 
 # Duplicate-manager support
@@ -646,12 +654,31 @@ def _fetch_scene_summary(scene_id: str):
     """
     payload = _stash_gql(query, {"id": scene_id}, timeout=10)
     scene = (payload.get("data") or {}).get("findScene")
-    if not scene:
-        return None
+    return _scene_summary(scene) if scene else None
+
+
+def _fetch_scene_summaries(scene_ids: list) -> dict:
+    """_fetch_scene_summary for many scenes in one query: {id: summary}, without missing ones."""
+    fields = "scenes { id title studio { name } files { path basename size } }"
+    payload = _stash_gql(
+        "query($ids: [ID!]) { findScenes(ids: $ids, filter: {per_page: -1}) { %s } }" % fields,
+        {"ids": scene_ids})
+    if payload.get("errors"):       # older Stash only has scene_ids: [Int!]
+        payload = _stash_gql(
+            "query($ids: [Int!]) { findScenes(scene_ids: $ids, filter: {per_page: -1}) { %s } }" % fields,
+            {"ids": [int(i) for i in scene_ids]})
+    err = _gql_errors(payload)
+    if err:
+        raise RuntimeError(err)
+    scenes = ((payload.get("data") or {}).get("findScenes") or {}).get("scenes") or []
+    return {str(s["id"]): _scene_summary(s) for s in scenes}
+
+
+def _scene_summary(scene: dict) -> dict:
     files = scene.get("files") or []
     primary = files[0] if files else {}
     return {
-        "scene_title": scene.get("title") or primary.get("basename") or f"Scene {scene_id}",
+        "scene_title": scene.get("title") or primary.get("basename") or f"Scene {scene['id']}",
         "studio":      (scene.get("studio") or {}).get("name"),
         "path":        primary.get("path"),
         "size":        sum(int(f.get("size") or 0) for f in files),
@@ -2741,6 +2768,9 @@ def admin_summary():
         return jsonify({
             "pending_pairings": len(pending_codes),
             "pending_actions":  sum(1 for a in actions.values() if a["status"] == "pending"),
+            # For plugins that queue deletes from the Stash page (/actions/request-batch).
+            "auto_approve_delete": bool(settings.get("auto_approve_delete")),
+            "auto_delete_files":   bool(settings.get("auto_delete_files")),
         })
 
 
@@ -2755,6 +2785,142 @@ def list_actions():
         items.sort(key=lambda a: a["requested_ts"], reverse=True)
         result = [_action_for_admin(a) for a in items]
     return jsonify({"actions": result})
+
+
+@app.post("/actions/request-batch")
+@require_admin
+def action_request_batch():
+    """
+    Queue delete requests from a plugin running in the Stash page (MRStashReaper).
+    Body: { "scene_ids": ["…", …], "source": "Stash Reaper", "reason": "…",
+            "confirm_auto": {"delete_files": bool} }
+
+    Returns {"results": [{scene_id, status: queued|already_queued|not_found}], "auto": bool}.
+    A scene that already has a pending request keeps it unchanged.
+
+    With auto-approve on, a batch would delete many scenes at once, so it is refused
+    (409, code "auto_approve_on", nothing queued) until the page sends confirm_auto:
+    the user saw that the scenes are deleted right away, and whether their files are too.
+    """
+    body   = request.get_json(silent=True) or {}
+    ids    = body.get("scene_ids")
+    source = str(body.get("source") or "").strip()[:60]
+    reason = str(body.get("reason") or "").strip()[:ACTION_REASON_MAX_LEN]
+    told   = body.get("confirm_auto")
+
+    if not isinstance(ids, list) or not ids or len(ids) > ACTION_BATCH_MAX:
+        return jsonify({"error": f"scene_ids must be a list of 1 to {ACTION_BATCH_MAX} scene ids"}), 400
+    ids = list(dict.fromkeys(str(i).strip() for i in ids))
+    if not all(i.isascii() and i.isdigit() for i in ids):
+        return jsonify({"error": "scene_ids must be numeric Stash scene ids"}), 400
+    if not source:
+        return jsonify({"error": "source is required"}), 400
+    if told is not None and not (isinstance(told, dict) and isinstance(told.get("delete_files"), bool)):
+        return jsonify({"error": "confirm_auto must be {\"delete_files\": true|false}"}), 400
+
+    def unconfirmed():
+        """Caller holds state_lock. The 409 body if auto-approve is on and the user wasn't told so."""
+        del_files = bool(settings.get("auto_delete_files"))
+        if not settings.get("auto_approve_delete") or (told and told["delete_files"] == del_files):
+            return None
+        return {"error": "Auto-approve is on: these scenes would be deleted right away. Confirm first.",
+                "code": "auto_approve_on", "auto_delete_files": del_files}
+
+    with state_lock:
+        refusal = unconfirmed()
+    if refusal:
+        return jsonify(refusal), 409
+    try:
+        found = _fetch_scene_summaries(ids)      # network call, outside the lock
+    except Exception as exc:
+        log.warning("Scene lookup failed for a batch of %d: %s", len(ids), exc)
+        return jsonify({"error": "Could not reach Stash to verify the scenes"}), 502
+
+    now, now_ts = _now_iso(), time.time()
+    results, new_ids = [], []
+    with state_lock:
+        refusal = unconfirmed()                  # the setting may have changed meanwhile
+        if refusal:
+            return jsonify(refusal), 409
+        auto = bool(settings.get("auto_approve_delete"))
+        open_ids = {a["scene_id"] for a in actions.values()
+                    if a["type"] == "delete_scene" and a["status"] in ("pending", "processing")}
+        _prune_actions()
+        for sid in ids:
+            if sid in open_ids:
+                results.append({"scene_id": sid, "status": "already_queued"})
+                continue
+            if sid not in found:
+                results.append({"scene_id": sid, "status": "not_found"})
+                continue
+            rec = {
+                "id":           uuid.uuid4().hex[:12],
+                "type":         "delete_scene",
+                "scene_id":     sid,
+                **found[sid],
+                "status":       "pending",
+                "requested_at": now,
+                "requested_ts": now_ts,
+                "resolved_at":  None,
+                "resolved_ts":  None,
+                "delete_file":  None,
+                "error":        None,
+                "warning":      None,
+                "undo_until":    None,
+                "undo_until_ts": None,
+                "requested_delete_file": None,     # whoever approves decides
+                "merge_into":       None,
+                "merge_into_title": None,
+                # Not a paired device: "plugin:…" is never a valid token.
+                "requesters":   [{"token_id": f"plugin:{source}", "device_name": source,
+                                  "reason": reason, "requested_at": now}],
+            }
+            actions[rec["id"]] = rec
+            new_ids.append(rec["id"])
+            results.append({"scene_id": sid, "status": "queued"})
+        _save_actions()
+
+    log.info("%s queued %d scene(s) for deletion%s", source, len(new_ids),
+             " [auto-approve on, confirmed]" if auto else "")
+    if auto and new_ids:
+        _start_batch(new_ids, told["delete_files"])
+    return jsonify({"results": results, "auto": auto})
+
+
+_batch_lock = threading.Lock()   # one batch at a time, so Stash isn't flooded
+
+
+def _start_batch(action_ids: list, delete_files: bool) -> None:
+    threading.Thread(target=_run_batch, args=(action_ids, delete_files),
+                     daemon=True, name="batch-delete").start()
+
+
+def _run_batch(action_ids: list, delete_files: bool) -> None:
+    """
+    Carry out a confirmed batch one scene at a time. Requests stay pending until their
+    turn, so they can still be denied, and turning auto-approve off stops the rest.
+    Files are deleted only if that was confirmed and is still switched on.
+    """
+    global _inflight
+    with _inflight_lock:
+        _inflight += 1           # an update restart waits for the batch
+    try:
+        with _batch_lock:
+            for action_id in action_ids:
+                with state_lock:
+                    if not settings.get("auto_approve_delete"):
+                        log.info("Auto-approve was turned off; the rest of the batch waits for approval")
+                        return
+                    a = actions.get(action_id)
+                    if not a or a["status"] != "pending":
+                        continue
+                    a["status"] = "processing"
+                    del_files = delete_files and bool(settings.get("auto_delete_files"))
+                    _save_actions()
+                _run_claimed_action(action_id, "approve", del_files, auto=True)
+    finally:
+        with _inflight_lock:
+            _inflight -= 1
 
 
 @app.post("/actions/resolve")

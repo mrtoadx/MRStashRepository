@@ -1,6 +1,6 @@
 name: MRStashSanitize
-description: Detects tag-like tokens in filenames (_BigAss, #BlowJob, CamelCase, etc.), strips them, renames the file, and adds the corresponding Stash tags. Presents a batch review UI before applying any changes. Its Folder Tags tab tags everything under a library folder and can keep tagging new files added there.
-version: 1.2.1
+description: Detects tag-like tokens in filenames (_BigAss, #BlowJob, CamelCase, etc.), strips them, renames the file, and adds the corresponding Stash tags. Presents a batch review UI before applying any changes. Its Folder Tags tab tags everything under a library folder and can keep tagging new files added there. Its Organize tab moves scenes into one folder per studio or performer, with a plan first, disk space checks and undo.
+version: 1.3.0
 exec:
   - python3
   - "{pluginDir}/MRStashSanitize.py"
@@ -14,6 +14,22 @@ tasks:
     description: Applies accepted changes - renames files and updates scene tags. Triggered by the UI; do not run manually.
     defaultArgs:
       mode: Apply Sanitization
+  - name: "Organize: Plan"
+    description: Works out which studio or performer folder each scene belongs in. Moves nothing. Uses the options last set in the Organize tab.
+    defaultArgs:
+      mode: "Organize: Plan"
+  - name: "Organize: Apply"
+    description: Moves the scenes checked in the Organize tab. Run from here, it goes on with a run that was interrupted.
+    defaultArgs:
+      mode: "Organize: Apply"
+  - name: "Organize: Undo Last Run"
+    description: Moves the files of the last Organize run back to where they were.
+    defaultArgs:
+      mode: "Organize: Undo Last Run"
+  - name: "Organize: Remove Empty Folders"
+    description: Removes the empty folders picked in the Organize tab. Started from the tab.
+    defaultArgs:
+      mode: "Organize: Remove Empty Folders"
 hooks:
   - name: Tag new files by folder
     description: Adds the tags of matching Folder Tags rules to new scenes, images and galleries found by a scan.
@@ -24,6 +40,7 @@ hooks:
 ui:
   javascript:
     - MRStashSanitize.js
+    - MRStashSanitizeOrganize.js
   css:
     - MRStashSanitize.css
   assets:
@@ -34,6 +51,12 @@ settings:
     description: >
       When enabled, tokens prefixed with _ or # that do not match any Stash tag
       (e.g. _4K, #720p, _SomeJunk) are also removed from the filename. Default is true.
+    type: BOOLEAN
+  fill_blank_titles:
+    displayName: Fill Blank Titles
+    description: >
+      When a scene has no title, Apply writes the new file name (without its extension)
+      as the title. Default is false, which leaves blank titles blank.
     type: BOOLEAN
   folder_tag_rules:
     displayName: Folder Tag Rules (JSON)

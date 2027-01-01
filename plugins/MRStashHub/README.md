@@ -10,6 +10,7 @@ that plugin's own window, exactly as its icon used to.
 | Batch Transcode | MRStashTranscode | the codec badge on scene pages is unchanged |
 | VR Tag Audit | MRStashVRTagger | badge: scenes needing the VR tag added or removed |
 | Duplicate Manager | MRStashDupManager | |
+| Stash Reaper | MRStashReaper | needs MRStashDeviceAuth 0.16.0+ for its delete queue |
 | Sourcerer | MRStashSourcerer | listed through its `window.MRStashSourcerer` global until it registers itself |
 | Device Auth | MRStashDeviceAuth | dot: sidecar online (green), starting (yellow), offline (red); badge: pending pairings and actions |
 | Cold Storage | MRStashColdStorage | |

@@ -19,6 +19,7 @@
 | GET | `/vtt/<id>` | Bearer token or ?token= | Stash's scrubber WebVTT (`/scene/<id>/vtt/thumbs`) with each cue's sprite pointed at the sidecar's `/sprite/<id>` (plus `?token=` if the VTT was fetched with one); 404 when Stash hasn't generated sprites |
 | GET | `/sprite/<id>` | Bearer token or ?token= | Stash's scrubber sprite sheet (`/scene/<id>/vtt/sprite`); 404 when not generated |
 | POST | `/actions/request` | Bearer token | Queue a request for the admin: `{type: "delete_scene", scene_id, delete_file?, merge_into?, reason?, undo_seconds?}` or `{type: "update_scene", scene_id, edit}` |
+| POST | `/actions/request-batch` | admin | Queue delete requests for up to 200 scenes from a plugin in the Stash page `{scene_ids, source, reason?, confirm_auto?}` ([details](delete-requests.md#many-scenes-at-once)) |
 | GET | `/actions/mine` | Bearer token | This device's requests and their status (`?scene_id=` to filter) |
 | POST | `/actions/cancel` | Bearer token | Withdraw this device's pending request `{id}` |
 | GET | `/` | none | Static page pointing to Stash |

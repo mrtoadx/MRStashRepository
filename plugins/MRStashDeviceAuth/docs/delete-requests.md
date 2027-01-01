@@ -16,6 +16,24 @@ request has `undo_until` (ISO time, empty when there is no window). An older
 sidecar ignores `undo_seconds` and, with auto-approve on, deletes at once; the
 app checks for 0.14.0 before it sends one.
 
+## Many scenes at once
+
+Since 0.16.0 a plugin in the Stash page can queue up to 200 scenes per call with
+`POST /actions/request-batch` (admin secret). MRStashReaper uses it through
+`window.MRStashDeviceAuth.requestDeletes()`. Each scene becomes an ordinary
+request, shown as coming from "Stash Reaper", and a scene that already has a
+pending request keeps that one.
+
+With **Auto-approve delete requests** on, the call is refused with `409` and code
+`auto_approve_on`, and nothing is queued, until it carries
+`confirm_auto: {"delete_files": true|false}`: the page told the user that the
+scenes are deleted right away, and whether their files are too. If the file
+setting has changed since, it is refused again.
+
+A confirmed batch runs in the background, one scene at a time. Scenes waiting
+their turn can still be denied. Turning auto-approve off, or a sidecar restart,
+leaves the rest pending for approval.
+
 ---
 
 Back to the [README](../README.md).

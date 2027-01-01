@@ -1,0 +1,768 @@
+"""Organize: the part that talks to Stash. Loads the library, runs the tasks and answers the Organize tab.
+
+Tasks (runPluginTask): Organize: Plan, Organize: Apply, Organize: Undo Last Run, Organize: Remove Empty Folders.
+Operations (runPluginOperation, args.mode): organize_info, organize_prepare, organize_prepare_undo, organize_results,
+organize_cancel, organize_empty_folders, organize_backup, organize_suggest.
+
+State is in <Stash config folder>/mrstash-sanitize/, so a plugin update can't wipe the journal:
+  library.json      what the last plan was made from     options.json   the last options
+  jobs/<run>.json   a checked list of moves              runs/<run>.jsonl   its journal
+  placed.json       scenes put somewhere by hand         suggestions.json   suggestions from other tools
+The tab reads assets/organize_plan.json and assets/organize_status.json.
+"""
+
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+
+import organize_apply as oa
+import organize_plan as op
+
+PLUGIN_ID = "MRStashSanitize"
+RULE_PLUGINS = ("MRStashSanitize", "MRStashSourcerer")
+RULES_SETTING = "folder_tag_rules"
+TASKS = ("Organize: Plan", "Organize: Apply", "Organize: Undo Last Run", "Organize: Remove Empty Folders")
+PAGE = 500
+
+SCENE_FIELDS = """id title studio { id } performers { id }
+  files { id path size zip_file { id } fingerprints { type value } }"""
+
+
+class UserError(Exception):
+    """Shown to the user as is."""
+
+
+def _log(level, text):
+    import sys
+    print(f"\x01{level}\x02{str(text).replace(chr(10), ' ')}", file=sys.stderr, flush=True)
+
+
+def write_json(path, data):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+# ── Stash ─────────────────────────────────────────────────────────────────────
+
+class Stash:
+    def __init__(self, url, headers):
+        self.url, self.headers = url, {"Content-Type": "application/json", **headers}
+
+    def call(self, query, variables=None):
+        req = urllib.request.Request(self.url, json.dumps({"query": query, "variables": variables or {}}).encode(),
+                                     self.headers, method="POST")
+        try:
+            with urllib.request.urlopen(req) as r:
+                res = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            try:
+                res = json.loads(e.read())
+            except ValueError:
+                raise oa.StashGone(f"Stash answered HTTP {e.code}")
+            if not isinstance(res, dict) or not res.get("errors"):
+                raise oa.StashGone(f"Stash answered HTTP {e.code}")
+        except (OSError, ValueError) as e:
+            raise oa.StashGone(f"Stash doesn't answer: {e}")
+        if res.get("errors"):
+            raise oa.MoveError("Stash: " + str(res["errors"][0].get("message")))
+        return res.get("data") or {}
+
+    def move_file(self, file_id, folder, name):
+        d = self.call("mutation M($i: MoveFilesInput!) { moveFiles(input: $i) }",
+                      {"i": {"ids": [file_id], "destination_folder": folder, "destination_basename": name}})
+        if not d.get("moveFiles"):
+            raise oa.MoveError("Stash didn't move the file")
+
+    def file_path(self, file_id):
+        try:
+            d = self.call("query F($id: ID) { findFile(id: $id) { path } }", {"id": file_id})
+        except oa.MoveError:
+            return None
+        return (d.get("findFile") or {}).get("path")
+
+    def file_id(self, path):
+        """Id of Stash's record for a path (an image next to a video can have one), or None."""
+        try:
+            d = self.call("query F($p: String) { findFile(path: $p) { id } }", {"p": path})
+        except oa.MoveError:
+            return None
+        return (d.get("findFile") or {}).get("id")
+
+    def scene(self, scene_id):
+        return self.call(f"query S($id: ID) {{ findScene(id: $id) {{ {SCENE_FIELDS} }} }}", {"id": scene_id}).get("findScene")
+
+    def pages(self, field, item, fields, filter_type=None, filter_arg=None, flt=None, progress=None):
+        page, got = 1, 0
+        extra = f", $x: {filter_type}" if flt else ""
+        arg = f", {filter_arg}: $x" if flt else ""
+        while True:
+            d = self.call(f"query P($f: FindFilterType{extra}) {{ {field}(filter: $f{arg}) {{ count {item} {{ {fields} }} }} }}",
+                          {"f": {"page": page, "per_page": PAGE, "sort": "id", "direction": "ASC"}, **({"x": flt} if flt else {})})[field]
+            yield from d[item]
+            got += len(d[item])
+            if progress:
+                progress(got, d["count"])
+            if got >= d["count"] or not d[item]:
+                return
+            page += 1
+
+    def config(self):
+        return self.call("query { configuration { general { stashes { path excludeVideo excludeImage } excludes } plugins } }")["configuration"]
+
+
+def _scene(s):
+    return {"id": s["id"], "title": s.get("title") or "", "studio_id": (s.get("studio") or {}).get("id"),
+            "performer_ids": [p["id"] for p in s.get("performers") or []],
+            "files": [{"id": f["id"], "path": f["path"], "size": f["size"], "zip": bool(f.get("zip_file")),
+                       "fingerprints": {x["type"]: x["value"] for x in f.get("fingerprints") or []}} for f in s["files"]]}
+
+
+def load_rules(plugins):
+    out = []
+    for pid in RULE_PLUGINS:
+        try:
+            rules = json.loads((plugins.get(pid) or {}).get(RULES_SETTING) or "[]")
+        except ValueError:
+            continue
+        out += [{**r, "plugin": pid} for r in rules if isinstance(r, dict) and r.get("folder_path")] if isinstance(rules, list) else []
+    return out
+
+
+def load_library(stash, progress=lambda done, total: None):
+    cfg = stash.config()
+    lib = {"stashes": cfg["general"]["stashes"], "excludes": cfg["general"]["excludes"], "rules": load_rules(cfg.get("plugins") or {})}
+    lib["studios"] = {s["id"]: {"name": s["name"], "aliases": s["aliases"], "parent_id": (s.get("parent_studio") or {}).get("id")}
+                      for s in stash.pages("findStudios", "studios", "id name aliases parent_studio { id }")}
+    lib["performers"] = {p["id"]: {"name": p["name"], "disambiguation": p.get("disambiguation") or "",
+                                   "aliases": p["alias_list"], "favorite": p["favorite"]}
+                         for p in stash.pages("findPerformers", "performers", "id name disambiguation alias_list favorite")}
+    lib["tags"] = [t["name"] for t in stash.pages("findTags", "tags", "id name")]
+    lib["gallery_folders"] = {g["folder"]["path"]: g["id"] for g in stash.pages("findGalleries", "galleries", "id folder { path }")
+                              if g.get("folder")}
+    lib["scenes"] = [_scene(s) for s in stash.pages("findScenes", "scenes", SCENE_FIELDS, progress=progress) if s["files"]]
+    return lib
+
+
+# ── State ─────────────────────────────────────────────────────────────────────
+
+class State:
+    def __init__(self, config_dir, assets_dir):
+        self.dir, self.assets = os.path.join(config_dir, "mrstash-sanitize"), assets_dir
+        for d in (os.path.join(self.dir, "jobs"), os.path.join(self.dir, "runs"), assets_dir):
+            os.makedirs(d, exist_ok=True)
+        try:
+            os.chmod(self.dir, 0o700)
+        except OSError:
+            pass
+        self._last = 0
+
+    def path(self, *parts):
+        return os.path.join(self.dir, *parts)
+
+    def journal(self, run):
+        if not re.fullmatch(r"[0-9A-Za-z_-]+", run or ""):
+            raise UserError("Unknown run")
+        return oa.Journal(self.path("runs", run + ".jsonl"))
+
+    def job(self, run):
+        if not re.fullmatch(r"[0-9A-Za-z_-]+", run or ""):
+            raise UserError("Unknown run")
+        job = read_json(self.path("jobs", run + ".json"))
+        if not job:
+            raise UserError("That list of moves is gone. Check the selection again.")
+        return job
+
+    def status(self, force=True, **data):
+        now = time.time()
+        if not force and now - self._last < 0.5:
+            return
+        self._last = now
+        write_json(os.path.join(self.assets, "organize_status.json"), {"updated_at": int(now), **data})
+
+    def runs(self):
+        """Runs that got as far as starting, oldest first."""
+        out = []
+        for name in sorted(os.listdir(self.path("runs"))):
+            if not name.endswith(".jsonl"):
+                continue
+            ev = oa.Journal(self.path("runs", name)).read()
+            head = next((e for e in ev if e["ev"] == "run"), None)
+            if not head:
+                continue
+            end = next((e for e in reversed(ev) if e["ev"] in ("end", "run")), None)
+            moved = oa.net_moves(ev)
+            out.append({"id": name[:-6], "kind": head["kind"], "of": head.get("of"), "started": int(head["t"]), "rows": head["rows"],
+                        "finished": bool(end and end["ev"] == "end" and not end.get("cancelled")),
+                        "moved": len(moved), "done": sum(r["status"] == "done" for r in oa.row_results(ev).values()),
+                        "undoable": head["kind"] == "apply" and bool(moved)})
+        undone = {r["of"] for r in out if r["kind"] == "undo" and r["finished"]}
+        for r in out:
+            r["undone"] = r["id"] in undone
+            r["undoable"] = r["undoable"] and not r["undone"]
+        return out
+
+    def lock(self):
+        """Only one Organize task at a time, also if Stash was restarted and an old one still runs."""
+        f = open(self.path("lock"), "w")
+        try:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except ImportError:
+            pass
+        except OSError:
+            raise UserError("Another Organize task is still running.")
+        return f
+
+
+def read_suggestions(state, lib):
+    """{scene_id: [suggestion]} from suggestions.json; unusable entries are left out."""
+    out = {}
+    for raw in (read_json(state.path("suggestions.json")) or {}).get("suggestions", []):
+        try:
+            sid, s = op.normalize_suggestion(raw, lib["studios"], lib["performers"])
+        except ValueError:
+            continue
+        out.setdefault(sid, []).append(s)
+    for v in out.values():
+        v.sort(key=lambda s: -s["confidence"])
+    return out
+
+
+# ── Plan ──────────────────────────────────────────────────────────────────────
+
+def task_plan(stash, state, args):
+    options = args.get("options")
+    options = json.loads(options) if isinstance(options, str) and options else options or read_json(state.path("options.json"))
+    if not options:
+        raise UserError("Open the Organize tab first: pick a destination and press Make plan.")
+    run = str(args.get("run_id") or "")
+    st = {"status": "running", "task": "plan", "run_id": run}
+    state.status(**st, message="Reading the library…", progress=1)
+
+    def reading(got, total):
+        state.status(force=False, **st, message=f"Reading scenes {got}/{total}…", progress=2 + int(48 * got / max(total, 1)))
+        _log("p", 0.5 * got / max(total, 1))
+    lib = load_library(stash, reading)
+    vols = oa.Volumes()
+
+    def planning(n, total):
+        state.status(force=False, **st, message=f"Planning {n}/{total}…", progress=50 + int(45 * n / max(total, 1)))
+        _log("p", 0.5 + 0.45 * n / max(total, 1))
+    plan = op.build_plan(lib, options, op.Disk(), vols, suggestions=read_suggestions(state, lib),
+                         placed=read_json(state.path("placed.json"), {}), progress=planning)
+    plan["space"] = op.space_check([r for r in plan["rows"] if r["status"] == "move"], vols, plan["options"]["reserve_bytes"])
+    plan["generated_at"] = int(time.time())
+    plan["plan_id"] = f"{int(time.time() * 1000)}"
+    write_json(state.path("library.json"), {"plan_id": plan["plan_id"], "library": lib})
+    write_json(state.path("options.json"), plan["options"])
+    write_json(os.path.join(state.assets, "organize_plan.json"), plan)
+    c = plan["counts"]
+    msg = f"{c['move']} scenes to move, {c['review']} need a decision, {c['in_place']} already in place."
+    state.status(**{**st, "status": "done"}, message=msg, progress=100)
+    _log("i", "Organize plan: " + msg)
+
+
+# ── Checking a selection ──────────────────────────────────────────────────────
+
+def _job_rows(rows):
+    return [{"id": r["id"], "title": r["title"], "basis": r["basis"], "basis_id": r["basis_id"], "manual": r["manual"],
+             "assign": r["assign"], "dest_folder": r["dest_folder"],
+             "files": [{k: f[k] for k in ("id", "old", "new", "size", "sidecars")} for f in r["files"]]} for r in rows]
+
+
+def op_prepare(stash, state, args):
+    saved = read_json(state.path("library.json"))
+    options = read_json(state.path("options.json"))
+    if not saved or not options or str(args.get("plan_id")) != saved["plan_id"]:
+        raise UserError("This plan is out of date. Make a new one.")
+    lib, decisions = saved["library"], json.loads(args.get("decisions") or "{}")
+    selected = [str(s) for s in json.loads(args.get("selected") or "[]")]
+    if not selected:
+        raise UserError("Nothing is selected.")
+    vols = oa.Volumes()
+    plan = op.build_plan(lib, options, op.Disk(), vols, decisions=decisions, selected=selected)
+    rows = [r for r in plan["rows"] if r["status"] == "move"]
+    space = op.space_check(rows, vols, plan["options"]["reserve_bytes"])
+    run = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid() % 1000:03d}"
+    job = {"run": run, "kind": "apply", "plan_id": saved["plan_id"], "options": plan["options"], "rows": _job_rows(rows),
+           "rules": plan["rules"]}
+    if rows and space["fits"]:
+        write_json(state.path("jobs", run + ".json"), job)
+    return {"run": run if rows and space["fits"] else None, "rows": len(rows), "files": sum(len(op.moves_of(r)) for r in rows),
+            "sidecars": sum(len(f["sidecars"]) for r in rows for f in r["files"]), "assign": sum(r["assign"] for r in rows),
+            "bytes": sum(f["size"] for r in rows for f in op.moves_of(r)),
+            "space": space, "folders": plan["folders"], "rules": plan["rules"], "warnings": plan["warnings"] + space["warnings"],
+            "undecided": [{"id": r["id"], "reason": "; ".join([r["reason"]] + r["notes"]), "files": r["files"],
+                           "status": r["status"], "duplicates": r["duplicates"]}
+                          for r in plan["rows"] if r["status"] != "move"],
+            "first_run": not any(r["kind"] == "apply" for r in state.runs())}
+
+
+def op_prepare_undo(stash, state, args):
+    runs = state.runs()
+    of = args.get("run") or next((r["id"] for r in reversed(runs) if r["undoable"]), None)
+    if not of or not any(r["id"] == of and r["undoable"] for r in runs):
+        raise UserError("There is no run to undo.")
+    later = [r["id"] for r in runs if r["id"] > of and r["undoable"]]
+    if later:
+        raise UserError("Undo the newer runs first.")
+    events = state.journal(of).read()
+    byrow = {}
+    for m in oa.net_moves(events):
+        byrow.setdefault(m["row"], []).append(m)
+    vols, rows = oa.Volumes(), []
+    for rid, moves in byrow.items():
+        files = [{"id": m["file_id"], "old": m["new"], "new": m["old"], "size": oa._size(m["new"]) or 0, "sidecars": []}
+                 for m in moves if m["kind"] == "video"]
+        side = [{"old": m["new"], "new": m["old"], "size": oa._size(m["new"]) or 0} for m in moves if m["kind"] != "video"]
+        if not files:
+            files = [{"id": None, "old": None, "new": None, "size": 0, "sidecars": []}]
+        files[0]["sidecars"] = side
+        rows.append({"id": rid, "title": "", "basis": None, "basis_id": None, "manual": False, "assign": False,
+                     "dest_folder": None, "files": files})
+    # Nothing is kept free here: the files only go back to where they already were.
+    space = op.space_check([{**r, "files": [f for f in r["files"] if f["new"]]} for r in rows], vols, 0)
+    run = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid() % 1000:03d}u"
+    if space["fits"]:
+        write_json(state.path("jobs", run + ".json"), {"run": run, "kind": "undo", "of": of, "rows": rows, "rules": [],
+                                                       "options": {"reserve_bytes": 0}})
+    return {"run": run if space["fits"] else None, "of": of, "rows": len(rows), "space": space}
+
+
+# ── Apply and undo ────────────────────────────────────────────────────────────
+
+def _check_row(row, scene, kind):
+    """Why this row can't go ahead as planned any more, or None."""
+    if not scene:
+        return "The scene is gone from Stash."
+    paths = {str(f["id"]): f["path"] for f in scene["files"]}
+    for f in row["files"]:
+        if f["id"] and paths.get(str(f["id"])) not in (f["old"], f["new"]):
+            return "The file was moved or replaced since the plan. Make a new plan."
+    if kind == "undo":
+        return None
+    if len(paths) != len(row["files"]):
+        return "The scene has other files now. Make a new plan."
+    if row["basis"] == "studio" and (scene.get("studio") or {}).get("id") != row["basis_id"]:
+        return "The scene's studio changed since the plan. Make a new plan."
+    if row["basis"] in ("performer", "unsorted") and scene.get("studio"):
+        return "The scene has a studio now. Make a new plan."
+    if row["basis"] == "performer" and row["basis_id"] not in [p["id"] for p in scene["performers"]]:
+        return "The scene's performers changed since the plan. Make a new plan."
+    return None
+
+
+def _assign(stash, row, scene):
+    kind, _, id_ = str(row["basis_id"]).partition(":")
+    if kind == "studio":
+        if (scene.get("studio") or {}).get("id"):
+            return None
+        stash.call("mutation U($i: SceneUpdateInput!) { sceneUpdate(input: $i) { id } }", {"i": {"id": row["id"], "studio_id": id_}})
+    else:
+        if id_ in [p["id"] for p in scene["performers"]]:
+            return None
+        stash.call("mutation B($i: BulkSceneUpdateInput!) { bulkSceneUpdate(input: $i) { id } }",
+                   {"i": {"ids": [row["id"]], "performer_ids": {"ids": [id_], "mode": "ADD"}}})
+    return {"kind": kind, "id": id_}
+
+
+def _unassign(stash, rid, a, scene):
+    if a["kind"] == "studio" and (scene.get("studio") or {}).get("id") == a["id"]:
+        stash.call("mutation U($i: SceneUpdateInput!) { sceneUpdate(input: $i) { id } }", {"i": {"id": rid, "studio_id": None}})
+    elif a["kind"] == "performer":
+        stash.call("mutation B($i: BulkSceneUpdateInput!) { bulkSceneUpdate(input: $i) { id } }",
+                   {"i": {"ids": [rid], "performer_ids": {"ids": [a["id"]], "mode": "REMOVE"}}})
+
+
+def update_rules(stash, changes):
+    """changes: [{plugin, old, new, keep_old}]. Points Folder Tags rules at the new folders; returns what was done."""
+    plugins, done = stash.config().get("plugins") or {}, []
+    for pid in {c["plugin"] for c in changes if c["plugin"] in RULE_PLUGINS}:
+        cfg = plugins.get(pid) or {}
+        try:
+            rules = json.loads(cfg.get(RULES_SETTING) or "[]")
+        except ValueError:
+            continue
+        for c in [c for c in changes if c["plugin"] == pid]:
+            rule = next((r for r in rules if r.get("folder_path") == c["old"]), None)
+            if not rule:
+                continue
+            there = next((r for r in rules if r.get("folder_path") == c["new"]), None)
+            added = there is None
+            if added:
+                rules.append({**rule, "folder_path": c["new"]})
+            if not c.get("keep_old"):
+                rules.remove(rule)
+            done.append({**c, "rule": rule, "added": added})
+        # configurePlugin replaces the whole map, so everything else goes back in
+        stash.call("mutation C($id: ID!, $i: Map!) { configurePlugin(plugin_id: $id, input: $i) }",
+                   {"id": pid, "i": {**cfg, RULES_SETTING: json.dumps(rules)}})
+    return done
+
+
+def restore_rules(stash, done):
+    plugins = stash.config().get("plugins") or {}
+    for pid in {d["plugin"] for d in done}:
+        cfg = plugins.get(pid) or {}
+        rules = json.loads(cfg.get(RULES_SETTING) or "[]")
+        for d in [d for d in done if d["plugin"] == pid]:
+            if d["added"]:
+                rules = [r for r in rules if r.get("folder_path") != d["new"]]
+            if not any(r.get("folder_path") == d["old"] for r in rules):
+                rules.append({k: v for k, v in d["rule"].items() if k != "plugin"})
+        stash.call("mutation C($id: ID!, $i: Map!) { configurePlugin(plugin_id: $id, input: $i) }",
+                   {"id": pid, "i": {**cfg, RULES_SETTING: json.dumps(rules)}})
+
+
+def run_job(stash, state, job, args, volumes=None):
+    """Carry out a job, or go on with one that was interrupted. Returns the counts."""
+    run, kind, journal = job["run"], job["kind"], state.journal(job["run"])
+    vols = volumes or oa.Volumes()
+    roots = [s["path"] for s in stash.config()["general"]["stashes"]]
+    cancel = state.path("cancel")
+    if args.get("rules"):               # kept with the job, so a resumed run still does it
+        job["rule_choice"] = json.loads(args["rules"])
+        write_json(state.path("jobs", run + ".json"), job)
+    total_bytes = [0, 0]
+    counts = {"done": 0, "failed": 0, "skipped": 0}
+    st = {"status": "running", "task": kind, "run_id": run, "total": len(job["rows"])}
+    note = [""]
+
+    def report(force=False, **kw):
+        n = sum(counts.values())
+        frac = total_bytes[0] / total_bytes[1] if total_bytes[1] else n / max(len(job["rows"]), 1)
+        state.status(force=force, **{**st, **counts, "message": note[0], "progress": int(100 * min(frac, 1)),
+                                     "bytes_done": total_bytes[0], "bytes_total": total_bytes[1], **kw})
+        if force or time.time() - report.last > 1:
+            report.last = time.time()
+            _log("p", min(frac, 1))
+    report.last = 0
+
+    def tick(n):
+        total_bytes[0] += n
+        if os.path.exists(cancel):
+            raise oa.Cancelled()
+        report()
+
+    mover = oa.Mover(stash, vols, journal, roots, (job.get("options") or {}).get("reserve_bytes"), tick)
+    for e in oa.open_moves(journal.read()):
+        _log("i", f"Sorting out an interrupted move: {mover.recover(e)}")
+    before = journal.read()
+    finished = {k: r for k, r in oa.row_results(before).items() if r["status"] == "done"}
+    here = {m["new"]: m["old"] for m in oa.net_moves(before)}       # moved by an earlier part of this run
+    assigned = {e["row"]: e for e in state.journal(job["of"]).read() if e["ev"] == "assigned"} if kind == "undo" else {}
+    journal.add("run", kind=kind, rows=len(job["rows"]), of=job.get("of"))
+    for r in job["rows"]:
+        if r["id"] not in finished:
+            for f in r["files"]:
+                if f["new"] and f["new"] != f["old"] and os.path.isdir(os.path.dirname(f["old"])) \
+                        and vols.needs_copy(os.path.dirname(f["old"]), os.path.dirname(f["new"])):
+                    total_bytes[1] += f["size"]
+    placed = read_json(state.path("placed.json"), {})
+
+    def place(row):
+        if kind == "undo":
+            placed.pop(row["id"], None)
+        elif row.get("manual"):
+            placed[row["id"]] = os.path.dirname(row["files"][0]["new"])
+    captions, cancelled = {}, False            # captions: {video: [its renamed subtitles]}
+    report(force=True)
+
+    for row in job["rows"]:
+        if row["id"] in finished:
+            place(row)                  # a killed run didn't get to save this
+            counts["done"] += 1
+            continue
+        note[0] = f"Scene {row['id']}"
+        report()
+        problems, moved = [], []
+        try:
+            if os.path.exists(cancel):
+                raise oa.Cancelled()
+            scene = stash.scene(row["id"])
+            why = _check_row(row, scene, kind)
+            if why:
+                journal.add("row", row=row["id"], status="skipped", error=why)
+                counts["skipped"] += 1
+                continue
+            paths = {str(f["id"]): f["path"] for f in scene["files"]}
+            for f in row["files"]:
+                if f["new"] and f["new"] != f["old"] and paths.get(str(f["id"])) == f["old"]:
+                    mover.move(f["old"], f["new"], row["id"], f["id"])
+                    moved.append(f)
+            for f in row["files"]:
+                for s in f["sidecars"]:
+                    if s["new"] in here or not os.path.lexists(s["old"]):
+                        continue
+                    try:
+                        fid = None if os.path.splitext(s["old"])[1].lower() not in op.IMAGE_EXTS else stash.file_id(s["old"])
+                        mover.move(s["old"], s["new"], row["id"], fid, "sidecar")
+                        if os.path.splitext(s["new"])[1].lower() in op.CAPTION_EXTS \
+                                and os.path.basename(s["new"]) != os.path.basename(s["old"]):
+                            captions.setdefault(f["new"], []).append(s["new"])
+                    except oa.MoveError as e:
+                        problems.append(f"{os.path.basename(s['old'])} stayed behind: {e}")
+            if row.get("assign"):
+                try:
+                    a = _assign(stash, row, scene)
+                    if a:
+                        journal.add("assigned", row=row["id"], **{"kind": a["kind"], "id": a["id"]})
+                except oa.MoveError as e:
+                    problems.append(f"Moved, but the suggestion wasn't saved on the scene: {e}")
+            if kind == "undo" and row["id"] in assigned:
+                _unassign(stash, row["id"], assigned[row["id"]], scene)
+            place(row)
+            journal.add("row", row=row["id"], status="done", notes=problems)
+            counts["done"] += 1
+        except oa.Cancelled:
+            cancelled = True
+            _take_back(mover, row, moved)
+            break
+        except oa.MoveError as e:
+            back = _take_back(mover, row, moved)
+            journal.add("row", row=row["id"], status="failed", error=str(e) + (" " + back if back else ""))
+            counts["failed"] += 1
+            _log("w", f"Organize: scene {row['id']} wasn't moved: {e}")
+        vols._info.clear()
+
+    write_json(state.path("placed.json"), placed)
+    extra = []
+    if not cancelled and kind == "apply" and job.get("rule_choice"):
+        want = {(c["plugin"], c["old"]) for c in job["rule_choice"]}
+        changes = [{"plugin": r["plugin"], "old": r["folder_path"], "new": r["suggested"],
+                    "keep_old": bool(r["staying"] or counts["failed"] or counts["skipped"])}
+                   for r in job["rules"] if r["suggested"] and (r["plugin"], r["folder_path"]) in want]
+        try:
+            done = update_rules(stash, changes) if changes and counts["done"] else []
+            if done:
+                journal.add("rules", changes=done)
+                extra.append(f"{len(done)} Folder Tags rules updated")
+        except oa.MoveError as e:
+            extra.append(f"Folder Tags rules weren't updated: {e}")
+    if kind == "undo" and not cancelled and not counts["failed"] and not counts["skipped"]:
+        old = [c for e in state.journal(job["of"]).read() if e["ev"] == "rules" for c in e["changes"]]
+        if old:
+            restore_rules(stash, old)
+    if captions:
+        # Stash remembers a subtitle by file name. Rescanning the video drops the old name, scanning the subtitle then
+        # links the new one. Both scans cover just these files and are queued behind this task.
+        try:
+            for i in ({"paths": sorted(p for p in captions if p), "rescan": True}, {"paths": sorted(p for v in captions.values() for p in v)}):
+                if i["paths"]:
+                    stash.call("mutation S($i: ScanMetadataInput!) { metadataScan(input: $i) }", {"i": i})
+            extra.append("Stash is scanning the renamed subtitles")
+        except oa.MoveError as e:
+            extra.append(f"scan for renamed subtitles didn't start: {e}")
+    journal.add("end", cancelled=cancelled, **counts)
+    _refresh_plan(state, journal.read())
+    if os.path.exists(cancel):
+        os.unlink(cancel)
+    word = "moved back" if kind == "undo" else "moved"
+    msg = f"{counts['done']} {word}, {counts['failed']} failed, {counts['skipped']} skipped" \
+        + (". Stopped; Resume goes on with the rest" if cancelled else "") + ("; " + "; ".join(extra) if extra else "") + "."
+    note[0] = msg
+    report(force=True, status="cancelled" if cancelled else "done", **({} if cancelled else {"progress": 100}))
+    _log("i", "Organize: " + msg)
+    return counts
+
+
+def _take_back(mover, row, moved):
+    """A scene's files stay together: if one can't go, the others come back."""
+    tick, mover.tick = mover.tick, None
+    try:
+        for f in reversed(moved):
+            mover.move(f["new"], f["old"], row["id"], f["id"])
+        return "The scene's other files were put back." if moved else ""
+    except oa.MoveError as e:
+        return f"Its other files couldn't be put back: {e}"
+    finally:
+        mover.tick = tick
+
+
+def _refresh_plan(state, events):
+    """Take what was moved out of the saved plan; rows that failed stay, with the reason."""
+    moved = {m["old"]: m["new"] for m in oa.net_moves(events) if m["kind"] == "video"}
+    res = oa.row_results(events)
+    path = os.path.join(state.assets, "organize_plan.json")
+    plan, saved = read_json(path), read_json(state.path("library.json"))
+    if plan:
+        plan["rows"] = [r for r in plan["rows"] if res.get(r["id"], {}).get("status") != "done"]
+        for r in plan["rows"]:
+            if r["id"] in res:
+                r["last_error"] = res[r["id"]].get("error", "")
+        write_json(path, plan)
+    if saved and moved:
+        for s in saved["library"]["scenes"]:
+            for f in s["files"]:
+                f["path"] = moved.get(f["path"], f["path"])
+        write_json(state.path("library.json"), saved)
+
+
+def task_apply(stash, state, args, kind="apply"):
+    run = args.get("run")
+    if not run:                         # started from Stash's Tasks page
+        if kind == "undo":
+            run = op_prepare_undo(stash, state, {}).get("run")
+            if not run:
+                raise UserError("Not enough free space to move the files back.")
+        else:
+            run = next((r["id"] for r in state.runs()[-1:] if not r["finished"] and not r["undone"]), None)
+            if not run:
+                raise UserError("There is no interrupted run to go on with. Start a run from the Organize tab.")
+    job = state.job(run)
+    if os.path.exists(state.path("cancel")):
+        os.unlink(state.path("cancel"))
+    for r in state.runs():              # first sort out moves that other runs left half done
+        if r["id"] != run:
+            j = state.journal(r["id"])
+            for e in oa.open_moves(j.read()):
+                oa.Mover(stash, oa.Volumes(), j, []).recover(e)
+    run_job(stash, state, job, args)
+
+
+# ── Empty folders ─────────────────────────────────────────────────────────────
+
+def _emptied_from(state):
+    """Folders that runs moved files out of, with their parents."""
+    out = set()
+    for r in state.runs():
+        for e in state.journal(r["id"]).read():
+            if e["ev"] == "done":
+                out.add(os.path.dirname(e["old"]))
+    return out
+
+
+def op_empty_folders(stash, state, args):
+    roots = [s["path"] for s in stash.config()["general"]["stashes"]]
+    starts = set()
+    for d in _emptied_from(state):
+        root = op.root_of(d, [op.norm_path(r) for r in roots])
+        if root and d != root:          # from the folder directly below the library folder down
+            starts.add(os.path.join(root, os.path.relpath(d, root).split(os.sep)[0]))
+    return {"folders": oa.empty_folders(starts, roots)}
+
+
+def task_cleanup(stash, state, args):
+    folders = json.loads(args.get("folders") or "[]")
+    if not folders:
+        raise UserError("Pick the folders to remove in the Organize tab.")
+    offered = set(op_empty_folders(stash, state, {})["folders"])
+    roots = [s["path"] for s in stash.config()["general"]["stashes"]]
+    removed, kept = oa.remove_folders([f for f in folders if f in offered], roots)
+    kept += [(f, "not empty any more") for f in folders if f not in offered]
+    msg = f"{len(removed)} empty folders removed" + (f", {len(kept)} kept" if kept else "") + "."
+    state.status(status="done", task="cleanup", run_id=str(args.get("run_id") or ""), message=msg, progress=100,
+                 removed=removed, kept=kept)
+    _log("i", "Organize: " + msg)
+
+
+# ── Small operations ──────────────────────────────────────────────────────────
+
+def op_info(stash, state, args):
+    vols, roots = oa.Volumes(), []
+    for s in stash.config()["general"]["stashes"]:
+        p = op.norm_path(s["path"])
+        r = {"path": p, "excludeVideo": s["excludeVideo"], "missing": not os.path.isdir(p)}
+        if not r["missing"]:
+            i = vols.info(p)
+            r.update(free=i["free"], total=i["total"], dev=i["dev"], reserve=op.default_reserve(i["total"]))
+        roots.append(r)
+    return {"roots": roots, "options": read_json(state.path("options.json")), "runs": state.runs()[-20:], "defaults": op.DEFAULT_OPTIONS}
+
+
+def op_results(stash, state, args):
+    events = state.journal(args.get("run")).read()
+    res = oa.row_results(events)
+    files = {}
+    for m in oa.net_moves(events):
+        files.setdefault(m["row"], []).append({"old": m["old"], "new": m["new"], "kind": m["kind"]})
+    stuck = [e for e in events if e["ev"] == "stuck"]
+    return {"rows": [{"id": k, "status": r["status"], "error": r.get("error"), "notes": r.get("notes") or [], "files": files.get(k, [])}
+                     for k, r in res.items()], "stuck": [{"id": e["row"], "error": e["error"]} for e in stuck]}
+
+
+def op_cancel(stash, state, args):
+    with open(state.path("cancel"), "w"):
+        pass
+    return {"ok": True}
+
+
+def op_backup(stash, state, args):
+    stash.call("mutation { backupDatabase(input: { download: false }) }")
+    return {"ok": True}
+
+
+def op_suggest(stash, state, args):
+    """Add suggestions from another tool. Each one replaces that source's earlier ones for the same scene."""
+    given = args.get("suggestions") or []
+    given = json.loads(given) if isinstance(given, str) else given
+    lib = {"studios": {s["id"]: {"name": s["name"], "aliases": s["aliases"]} for s in stash.pages("findStudios", "studios", "id name aliases")},
+           "performers": {p["id"]: {"name": p["name"], "aliases": p["alias_list"]}
+                          for p in stash.pages("findPerformers", "performers", "id name alias_list")}}
+    good, bad = [], []
+    for i, raw in enumerate(given):
+        try:
+            _, s = op.normalize_suggestion(raw, lib["studios"], lib["performers"])
+            good.append({"scene_id": str(raw["scene_id"]), s["kind"]: s["id"], **{k: s[k] for k in ("confidence", "reason", "source")}})
+        except ValueError as e:
+            bad.append({"index": i, "error": str(e)})
+    new = {(g["scene_id"], g["source"]) for g in good}
+    have = (read_json(state.path("suggestions.json")) or {}).get("suggestions", [])
+    have = [h for h in have if (str(h.get("scene_id")), h.get("source")) not in new]
+    write_json(state.path("suggestions.json"), {"version": 1, "suggestions": have + good})
+    return {"saved": len(good), "rejected": bad}
+
+
+OPERATIONS = {"organize_info": op_info, "organize_prepare": op_prepare, "organize_prepare_undo": op_prepare_undo,
+              "organize_results": op_results, "organize_cancel": op_cancel, "organize_empty_folders": op_empty_folders,
+              "organize_backup": op_backup, "organize_suggest": op_suggest}
+
+
+def handles(mode):
+    return mode in TASKS or mode in OPERATIONS
+
+
+def main(mode, url, headers, config_dir, assets_dir, args):
+    """Run a task or an operation. Returns the process's exit code; operations answer as JSON on stdout."""
+    stash, state = Stash(url, headers), State(config_dir, assets_dir)
+    if mode in OPERATIONS:
+        try:
+            print(json.dumps({"output": OPERATIONS[mode](stash, state, args)}), flush=True)
+        except (UserError, op.PlanError, oa.MoveError, oa.StashGone) as e:
+            print(json.dumps({"output": {"error": str(e)}}), flush=True)
+        return 0
+    task = {"Organize: Plan": "plan", "Organize: Apply": "apply", "Organize: Undo Last Run": "undo"}.get(mode, "cleanup")
+    try:
+        with state.lock():
+            if task == "plan":
+                task_plan(stash, state, args)
+            elif task == "cleanup":
+                task_cleanup(stash, state, args)
+            else:
+                task_apply(stash, state, args, task)
+        return 0
+    except (UserError, op.PlanError, oa.MoveError, oa.StashGone) as e:
+        msg = str(e)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        msg = f"Unexpected problem ({type(e).__name__}: {e}). See Stash's log."
+    if isinstance(msg, str):
+        state.status(status="error", task=task, run_id=str(args.get("run") or args.get("run_id") or ""), message=msg, progress=0)
+        _log("e", f"Organize: {msg}")
+    return 1

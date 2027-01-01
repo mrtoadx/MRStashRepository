@@ -1,0 +1,10 @@
+name: MRStashReaper
+description: Finds scenes rated under a threshold, optionally only those with certain tags, and puts the ones you pick into MRStashDeviceAuth's delete queue (Pending Actions). Needs MRStashDeviceAuth 0.16.0 or newer. Opens from the MRStash menu, or from its own navbar icon without MRStashHub.
+version: 1.0.0
+url: https://github.com/mrtoadx/MRStashReaper
+# requires: MRStashDeviceAuth
+ui:
+  javascript:
+    - MRStashReaper.js
+  css:
+    - MRStashReaper.css

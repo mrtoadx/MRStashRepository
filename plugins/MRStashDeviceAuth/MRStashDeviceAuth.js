@@ -1,5 +1,10 @@
 /**
- * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.12.0
+ * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.16.0
+ *
+ * Changelog v0.16.0
+ * -----------------
+ * - window.MRStashDeviceAuth: lets another MRStash plugin in the page
+ *   (MRStashReaper) add scenes to the delete queue and open Pending Actions.
  *
  * Changelog v0.12.0
  * -----------------
@@ -605,14 +610,14 @@
     // Modal — React component
     // -------------------------------------------------------------------------
 
-    function DeviceAuthModal({ onClose }) {
+    function DeviceAuthModal({ onClose, initialTab }) {
         const { useState, useEffect, useRef } = React;
         const [pending, setPending]   = useState([]);
         const [devicesList, setDevs]  = useState([]);
         const [error, setError]       = useState(null);
         const [loading, setLoading]   = useState(true);
         const [online, setOnline]     = useState(sidecarRunning);
-        const [tab, setTab]           = useState("devices");
+        const [tab, setTab]           = useState(initialTab || "devices");
         const [actionsList, setActs]  = useState([]);
         const [selected, setSelected] = useState(() => new Set());
         const [deleteFile, setDelFile] = useState(false);
@@ -1215,7 +1220,7 @@
 
     let _modalRoot = null;
 
-    function openDeviceAuthModal() {
+    function openDeviceAuthModal(tab) {
         if (!React || !ReactDOM) {
             console.error(`[${PLUGIN_ID}] React/ReactDOM not available — cannot render modal.`);
             return;
@@ -1227,7 +1232,10 @@
             document.body.appendChild(_modalRoot);
         }
         ReactDOM.render(
-            ce(DeviceAuthModal, { onClose: closeDeviceAuthModal }),
+            ce(DeviceAuthModal, {
+                onClose: closeDeviceAuthModal,
+                initialTab: typeof tab === "string" ? tab : undefined, // may be a click event
+            }),
             _modalRoot
         );
     }
@@ -1239,11 +1247,60 @@
     }
 
     // -------------------------------------------------------------------------
+    // For other MRStash plugins in this page (MRStashReaper)
+    // -------------------------------------------------------------------------
+
+    async function adminJson(path, opts) {
+        await portReady;
+        if (!ADMIN_SECRET) await loadAdminSecret();
+        const res  = await sidecarAdmin(path, opts);
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            const err = new Error(json.error || `Device Auth sidecar answered ${res.status}`);
+            Object.assign(err, { status: res.status, code: json.code, autoDeleteFiles: json.auto_delete_files });
+            throw err;
+        }
+        return json;
+    }
+
+    window.MRStashDeviceAuth = {
+        /** {online, canQueue, autoApprove, autoDeleteFiles}; canQueue is false for a sidecar before 0.16.0. */
+        async status() {
+            try {
+                const s = await adminJson("/summary", { signal: AbortSignal.timeout(4000) });
+                return { online: true, canQueue: typeof s.auto_approve_delete === "boolean",
+                         autoApprove: !!s.auto_approve_delete, autoDeleteFiles: !!s.auto_delete_files };
+            } catch (err) {
+                return { online: !!err.status, canQueue: false, autoApprove: false, autoDeleteFiles: false,
+                         error: err.message };
+            }
+        },
+        /** Every request the sidecar still remembers, newest first. */
+        async listRequests() { return (await adminJson("/actions?status=all")).actions || []; },
+        /**
+         * Queue up to 200 scenes for deletion: {results: [{scene_id, status}], auto}.
+         * Throws with code "auto_approve_on" unless confirmAuto ({delete_files}) says the
+         * user was told they are deleted right away.
+         */
+        async requestDeletes(sceneIds, { source, reason, confirmAuto } = {}) {
+            const out = await adminJson("/actions/request-batch", {
+                method: "POST",
+                body: JSON.stringify({ scene_ids: sceneIds, source, reason, confirm_auto: confirmAuto }),
+            });
+            pollSummary();
+            return out;
+        },
+        openActions() { closeDeviceAuthModal(); openDeviceAuthModal("actions"); },
+    };
+
+    // -------------------------------------------------------------------------
     // Boot
     // -------------------------------------------------------------------------
 
+    const portReady = loadPort();
+
     async function boot() {
-        await loadPort();
+        await portReady;
         await loadAdminSecret();  // best-effort; will be retried on demand
         watchNavbar();
         await checkHealth();

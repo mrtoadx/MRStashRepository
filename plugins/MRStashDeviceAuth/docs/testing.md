@@ -9,6 +9,9 @@ python3 -m unittest discover -s tests
 and cancellable with auto-approve on, run after the window, skipped by an admin's
 approve, bad values refused).
 
+`tests/test_batch_requests.py` covers queueing many scenes at once (admin secret, duplicates, missing
+scenes, and the confirmation and brakes when auto-approve is on).
+
 `tests/test_self_approval.py` covers the flow in [self-approval.md](self-approval.md)
 (pair, approve with the admin secret, fetch the token, revoke; nothing but the secret
 approves; the raw API key is in none of the answers).
