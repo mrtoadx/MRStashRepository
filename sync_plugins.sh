@@ -35,6 +35,12 @@ while read -r name url ref <&3; do
         treeish=HEAD
     fi
 
+    # nothing to copy (no commits yet, or no such checkout with --local): keep the last copy too
+    if ! git -C "$src" rev-parse -q --verify "$treeish^{commit}" >/dev/null 2>&1; then
+        echo "warning: $name has no commit to sync; leaving plugins/$name as it is" >&2
+        continue
+    fi
+
     dest="plugins/$name"
     rm -rf "$dest"
     mkdir -p "$dest"

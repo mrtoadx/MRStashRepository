@@ -8,3 +8,4 @@ MRStashSourcerer https://github.com/mrtoadx/MRStashSourcerer.git
 MRStashTranscode https://github.com/mrtoadx/MRStashTranscode.git
 MRStashVRTagger https://github.com/mrtoadx/MRStashVRTagger.git
 MRStashColdStorage https://github.com/mrtoadx/MRStashColdStorage.git
+MRStashReaper https://github.com/mrtoadx/MRStashReaper.git

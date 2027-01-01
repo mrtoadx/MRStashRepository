@@ -90,7 +90,7 @@ bash build_site.sh _site/main    # build index.yml and the zips (needs zip)
 ```
 
 - Only committed files are copied.
-- If a repo can't be cloned, the sync prints a warning and keeps the last copy.
+- If a repo can't be cloned or has no commits yet, the sync prints a warning and keeps the last copy. A plugin that was never synced stays out of the index until its repo has a first push.
 - `.idea`, `.github`, `.gitignore` and `.gitattributes` are left out. To leave out more, add `<path> export-ignore` to the plugin repo's `.gitattributes`.
 - The build replaces its output folder. Don't commit `_site`.
 
