@@ -39,7 +39,7 @@ If you use MRStashColdStorage, organize first and then preview it there.
 - A scene already in its folder, or anywhere below it, stays. A second plan right after a run is empty.
 - A folder that differs only by case, accents, spaces or punctuation is reused instead of making a near duplicate.
 - Folder names are made safe for Linux, Windows and SMB. Two performers with the same name are told apart by their disambiguation.
-- Scenes without a studio or performer get suggestions from studio and performer names and aliases found in their folder and file names: whole words only, longest first, short and ordinary names only when they are the entire folder name. A suggestion is never applied by itself. Saving it on the scene is a separate tick box.
+- Scenes without a studio or performer get suggestions from studio and performer names and aliases found in their folder and file names: whole words only, longest first, short and ordinary names only when they are the entire folder name. If no whole name is found, a name that is misspelled, run together or cut short (`rdbarnflms`, `zoe_miler`) is suggested too, when at least 90 percent of the spelling matches; if two names come that close, both are shown at 50 percent. A suggestion is never applied by itself. Saving it on the scene is a separate tick box.
 - A name that is taken is never overwritten. You get a free name to accept, and a note if the two look like duplicates (same fingerprint).
 
 ### What moves and what doesn't
@@ -66,6 +66,69 @@ Stash can move files between drives itself, but without a checksum or a flush to
 
 State is kept in `<Stash config folder>/mrstash-sanitize/` (journals in `runs/`), so updating the plugin doesn't lose it.
 
+### Suggestions from a local model
+
+Off until you turn it on. A model on a server of your own reads the names of scenes the rules can't place (*Needs review*, and neither a whole name nor a similar spelling found) and suggests one. Any server with an OpenAI-style API works: Ollama, LM Studio, llama.cpp's `llama-server` and others (`GET /v1/models`, `POST /v1/chat/completions` with streaming).
+
+**What is sent, and where**
+
+- The folder names below the library folder (the last three), the file name, an existing title, and a few of your studios and performers that look alike, picked by code. No pictures, videos, full paths or scene ids.
+- Only to the address you enter, and only if it is on this machine or your local network. The plugin follows no redirect, uses no proxy and has no other server to fall back to. If yours can't be used you get the reason, and the rules work as before.
+- Models whose name ends in `-cloud` or `:cloud` (Ollama's way to run a model on the internet) aren't listed or used.
+- The plugin can't see what the server does with a request. See *Does the server keep it local?* below.
+
+**Set it up with Ollama**
+
+1. Install [Ollama](https://ollama.com) on a computer with a good graphics card and get a model: `ollama pull gemma4:12b`. No model has been measured with this plugin yet; 8 to 12 billion parameters is a sensible start.
+2. If Ollama isn't on the same system as Stash, let it listen on the network: set the environment variable `OLLAMA_HOST=0.0.0.0` for Ollama and restart it. It has no password, so allow port 11434 in the firewall only for the computer that runs Stash.
+3. In the Organize tab, *Needs review* → *Get suggestions from a local model…*: enter the address and press **Save and test**.
+4. Confirm the server (Ollama doesn't say whether it is local only), tick *Use a local model*, and pick a model or leave it on automatic.
+
+| Where Stash runs | Address of Ollama |
+|---|---|
+| The same computer, no container | `http://127.0.0.1:11434` |
+| Another computer on your network | `http://<its address>:11434` |
+| Docker, Ollama on the Docker host | `http://host.docker.internal:11434`. On Linux add `extra_hosts: ["host.docker.internal:host-gateway"]` to the Stash service, and step 2 applies: inside a container `127.0.0.1` is the container itself |
+| Docker, Ollama in the same Compose project | `http://ollama:11434` (the service's name) |
+
+Others: LM Studio has port 1234 (*Serve on Local Network* on), `llama-server` has 8080 (`--host 0.0.0.0`, and `--api-key` for a key). The address may end in `/v1` or not, and may have a path before it. Enter an API key if the server wants one; over plain `http://` it crosses your network unencrypted. For an `https://` address with a certificate of its own, paste the CA certificate.
+
+The key is kept in `<Stash config folder>/mrstash-sanitize/local_model.key` (mode 0600), never in Stash's settings, and is sent only to the address it was entered for. If you change the address, enter it again.
+
+**Does the server keep it local?**
+
+A server on your network can still pass requests on to the internet. It may declare that it doesn't with one optional field in its `GET /v1/models` answer:
+
+```json
+{"object": "list", "data": [{"id": "gemma4:12b", "object": "model"}], "local_only": true}
+```
+
+`"local_only": true` means: this server answers every request itself or on machines of the same local network, and never passes its contents to another network. Any other value, or no field, declares nothing. It is a promise of the server, which the plugin shows but can't check.
+
+- Declared: the plugin says so, and asks again before every request. If the field disappears, it stops sending until you confirm the server yourself.
+- Not declared (Ollama, LM Studio and most others): the plugin warns you and sends nothing until you confirm that address. Another address needs a new confirmation.
+
+**Use**
+
+- **Suggest with local model** asks about ten scenes at a time. You can close the window or press **Stop**; started again, it goes on with the rest. It waits up to ten minutes for a server that is busy or starting up (status 429, 502, 503 or 504; it follows `Retry-After`). Stash runs one task at a time, so scans wait meanwhile.
+- Suggestions are labelled *local model* and nothing is preselected. Accept one, or one for the whole folder. Then **Check** and **Move** as usual.
+- **Find similar folders** proposes badly named folders that belong to one studio (`bluekite_07`, `Blue.Kite-3`). Nothing is ticked. Ticked folders become decisions for their scenes.
+- *Not in Stash yet* marks a new name. Accepted, it's only a folder. Creating the studio or performer and setting it on the scenes is a tick box of its own, and so is filling in blank titles. Undo takes both off the scenes again, but leaves the created studio or performer in Stash.
+- **Remove all its answers** deletes its suggestions and the stored answers.
+
+**What is believed.** The model never gives a path and never moves anything. An answer counts only for a scene that was sent. An existing name needs support in the scene's own names, and initials or loose matches get at most 55 percent. A new name must stand in the text letter for letter and may not be an ordinary word or one of your tags. Where most scenes of a folder agree they get one answer; where they contradict each other, only names that stand in the file's own name remain. File names are data: orders in them are ignored, and if a model obeyed one, these checks still apply.
+
+**Is it worth it?** `tests/eval_models.py` has 73 made-up scenes with bad names, 53 of them with a name to find. No model was needed for most:
+
+| All 73 scenes | Right | Wrong | Precision | Unknown |
+|---|---|---|---|---|
+| Whole names only (up to 1.4.0) | 4 of 53 | 2 | 67% | 92% |
+| With similar spellings (1.5.0) | 37 of 53 | 2 | 95% | 47% |
+
+Both wrong ones are file names that contain an order with a studio's full name in it. With 2,900 made-up names instead of 43 (`tests/eval_spelling.py`), 276 of 277 confident spelling suggestions were right, and 381 plain file names got none.
+
+36 scenes are left for a model, 16 of them with a name to find: initials, names Stash doesn't have yet, and spellings further off. A looser spelling rule doesn't help there (from 80 percent: 3 right, 4 wrong). **Real models haven't been measured yet**, so treat the model as an experiment for what's left.
+
 ### Suggestion interface
 
 Other tools can add suggestions for scenes under Needs review. They show up next to the plugin's own, highest confidence first, and always need your OK. Run the operation `organize_suggest`, then make a new plan:
@@ -81,6 +144,8 @@ mutation { runPluginOperation(plugin_id: "MRStashSanitize", args: { mode: "organ
 | `scene_id` | Stash's scene id |
 | `studio`, `performer` or `folder` | One of them. A studio or performer that exists in Stash, by id, name or alias; or a folder below the destination. With both a name and a folder, the folder is used if the name is unknown |
 | `confidence` | 0 to 1 (default 0.5) |
+| `new_studio` or `new_performer` | Instead of those: a name that isn't in Stash. It gets the folder it would have as a studio or performer |
+| `title` | Optional. Offered for scenes without a title |
 | `reason`, `source` | Shown with the suggestion. New ones replace that source's earlier ones for the same scene |
 
 The answer is `{saved, rejected: [{index, error}]}`. Suggestions are stored in `mrstash-sanitize/suggestions.json`. The scenes that need one are the rows with `"status": "review"` and `no_match` or `multi_performer` in `codes` in `assets/organize_plan.json`.
@@ -93,6 +158,8 @@ The answer is `{saved, rejected: [{index, error}]}`. Suggestions are stored in `
 | `organize_plan.py` | Decides where files go. Changes nothing |
 | `organize_apply.py` | Moves files: drives, verified copy, journal, recovery, empty folders |
 | `organize_tasks.py` | Talks to Stash, runs the tasks, answers the tab |
+| `organize_ai.py` | Local model: candidates, prompts, what of an answer is believed |
+| `local_model.py` | Local model: the only code that connects to anything but Stash |
 | `MRStashSanitizeOrganize.js` | The Organize tab |
 
 The headset app and MRStashDeviceAuth run *Scan for Dirty Filenames* and *Apply Sanitization* and read `sanitize_status.json` and `sanitize_report.json`. Keep those names, arguments and fields. Organize has its own files.
@@ -100,6 +167,8 @@ The headset app and MRStashDeviceAuth run *Scan for Dirty Filenames* and *Apply 
 Tests use made-up files only:
 
 ```
-python3 -m unittest discover -s tests       # under a second
+python3 -m unittest discover -s tests       # about 3 s
 python3 tests/e2e.py --shots /tmp/shots     # real Stash in Docker, real browser; about 35 s
+python3 tests/e2e_model.py                  # the same with a stand-in model server; about 15 s
+python3 tests/eval_models.py                # local models compared on made-up names (see its first lines)
 ```

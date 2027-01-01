@@ -5,9 +5,11 @@ where each scene's files would go and why. organize_apply.py moves files; it nev
 See README.md, "Organize", for the rules and for the suggestion interface.
 """
 
+import difflib
 import os
 import re
 import unicodedata
+from collections import Counter
 
 PLAN_VERSION = 1
 
@@ -239,6 +241,136 @@ def suggest(paths, root, index, cache=None):
     return sorted(found.values(), key=lambda s: (-s["confidence"], s["kind"] != "studio", s["name"].casefold(), s["id"]))
 
 
+# ── Names that are misspelled, run together or cut short ────────────────────────────────────
+
+def key_of(name):
+    return "".join(tokens(name))
+
+
+def _grams(key):
+    return {key[i:i + 3] for i in range(len(key) - 2)}
+
+
+def _initials(name):
+    words = [w for w in re.findall(r"[^\W\d_]+", _fold(name)) if len(w) > 1]
+    return "".join(w[0] for w in words).casefold() if len(words) >= 3 else ""
+
+
+def support(name, text):
+    """0 to 1: how well a name is found in a text, as a run of whole words. 1: it is there; 0.6: only its initials are."""
+    key, words = key_of(name), tokens(text)
+    if not key or not words:
+        return 0.0
+    best, n = 0.0, len(tokens(name))
+    short = _initials(name)
+    if short and short in words:
+        best = 0.6
+    for i in range(len(words)):
+        run = ""
+        for j in range(i, min(len(words), i + n + 3)):
+            run += words[j]
+            if run == key:
+                return 1.0
+            if len(run) > 1.5 * len(key) + 2:
+                break
+            if min(len(run), len(key)) >= 5 and run[0] == key[0]:
+                m = difflib.SequenceMatcher(None, key, run, autojunk=False)
+                if m.real_quick_ratio() > best and m.quick_ratio() > best:
+                    best = max(best, m.ratio())
+    return round(min(best, 0.99), 2)
+
+
+def support_in(name, texts):
+    return max((support(name, t) for t in texts), default=0.0)
+
+
+def is_weak(name):
+    """A name too short or ordinary to be recognised inside a longer one."""
+    words = tokens(name)
+    return len("".join(words)) < 4 or all(w in COMMON_WORDS or w.isdigit() for w in words)
+
+
+PER_SCENE = 6                      # candidates of each kind
+
+
+class Names:
+    """Finds the few studios and performers worth offering for a text, out of thousands."""
+
+    def __init__(self, lib):
+        self.entries, self.grams, self.initials, self.by_key, self.spellings = [], {}, {}, {}, {}
+        for kind, table in (("studio", lib["studios"]), ("performer", lib["performers"])):
+            for id_, e in table.items():
+                self.spellings[kind, id_] = [e["name"]] + list(e.get("aliases") or [])
+                for n in self.spellings[kind, id_]:
+                    self.by_key.setdefault((kind, key_of(n)), set()).add(id_)
+                    if is_weak(n):
+                        continue
+                    i = len(self.entries)
+                    self.entries.append((kind, id_, n, len(_grams(key_of(n))) or 1))
+                    for g in _grams(key_of(n)):
+                        self.grams.setdefault(g, []).append(i)
+                    if _initials(n):
+                        self.initials.setdefault(_initials(n), []).append(i)
+
+    def find(self, texts, most=PER_SCENE):
+        """[(score, kind, id)] for both kinds, best first."""
+        hits = Counter()
+        for t in texts:
+            words = tokens(t)
+            for g in _grams("".join(words)):
+                hits.update(self.grams.get(g, ()))
+            for w in set(words):
+                for i in self.initials.get(w, ()):
+                    hits[i] += 1000
+        rough = sorted(((c / self.entries[i][3], i) for i, c in hits.items() if c / self.entries[i][3] >= 0.35), reverse=True)[:60]
+        best = {}
+        for _, i in rough:
+            kind, id_, name, _n = self.entries[i]
+            s = support_in(name, texts)
+            if s >= 0.6 and s > best.get((kind, id_), 0):
+                best[kind, id_] = s
+        out = []
+        for kind in ("studio", "performer"):
+            out += sorted(((s, k, i) for (k, i), s in best.items() if k == kind), key=lambda x: (-x[0], x[2]))[:most]
+        return out
+
+
+def clean(text, most=200):
+    return re.sub(r"[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+", " ", str(text or "")).strip()[:most]
+
+
+def name_texts(path, title, roots):
+    """{"folder", "file", "title"} of a scene: names only, never a full path."""
+    root = root_of(path, roots) or os.path.dirname(path)
+    parts = os.path.relpath(path, root).split(os.sep)
+    stem = os.path.splitext(parts[-1])[0]
+    title = clean(title)
+    return {"folder": clean(" / ".join(parts[:-1][-3:])), "file": clean(stem), "title": "" if title == clean(stem) else title}
+
+
+ALIKE = 0.9                        # from here on a spelling is suggested: 94 percent right in tests/eval_models.py, 90 at 0.8
+SPELLING = "spelling"
+
+
+def spelled_like(texts, names, cache=None):
+    """Suggestions for studios and performers whose names are spelled much like something in a scene's names, best first."""
+    texts = [(where, t) for where, t in texts.items() if t]
+    key = tuple(texts)
+    if cache is not None and key in cache:
+        return cache[key]
+    hits = [(s, k, i) for s, k, i in names.find([t for _, t in texts]) if s >= ALIKE]
+    out = []
+    for s, kind, i in sorted(hits, key=lambda h: (-h[0], h[1] != "studio", h[2])):
+        rival = any(k == kind and j != i and abs(s - r) < 0.05 for r, k, j in hits)
+        where, text = max(texts, key=lambda wt: max(support(n, wt[1]) for n in names.spellings[kind, i]))
+        what = {"folder": "folder", "file": "file name", "title": "title"}[where]
+        out.append({"kind": kind, "id": i, "confidence": 0.5 if rival else 0.75, "source": SPELLING,
+                    "reason": f'{what} "{text}" is spelled much like the {kind} name' + ("; another one is as close" if rival else "")})
+    if cache is not None:
+        cache[key] = out
+    return out
+
+
 def normalize_suggestion(raw, studios, performers):
     """Check one external suggestion (see README, "Suggestion interface"). Returns (scene_id, suggestion) or ValueError."""
     if not isinstance(raw, dict) or not str(raw.get("scene_id") or "").strip():
@@ -249,6 +381,8 @@ def normalize_suggestion(raw, studios, performers):
         raise ValueError("confidence must be a number from 0 to 1")
     base = {"confidence": round(conf, 2), "reason": str(raw.get("reason") or "")[:300],
             "source": str(raw.get("source") or "external")[:40]}
+    if isinstance(raw.get("title"), str) and raw["title"].strip():
+        base["title"] = raw["title"].strip()[:200]
     for kind, table in (("studio", studios), ("performer", performers)):
         want = raw.get(kind)
         if not want:
@@ -264,6 +398,17 @@ def normalize_suggestion(raw, studios, performers):
             return str(raw["scene_id"]), {"kind": kind, "id": hit, "name": table[hit]["name"], **base}
         if not raw.get("folder"):
             raise ValueError(f"no single {kind} in Stash is called that")
+    for kind, table in (("studio", studios), ("performer", performers)):
+        want = raw.get("new_" + kind)
+        if not want:
+            continue
+        want = str(want).strip()[:100]
+        hits = [i for i, e in table.items() if norm_key(want) in [norm_key(n) for n in [e["name"]] + list(e.get("aliases") or [])]]
+        if len(hits) == 1:                  # it exists by now
+            return str(raw["scene_id"]), {"kind": kind, "id": hits[0], "name": table[hits[0]]["name"], **base}
+        if hits or not safe_component(want):
+            raise ValueError(f"not usable as a new {kind}")
+        return str(raw["scene_id"]), {"kind": "new_" + kind, "id": want, "name": want, **base}
     if raw.get("folder"):
         rel = safe_relpath(raw["folder"])
         return str(raw["scene_id"]), {"kind": "folder", "id": rel, "name": rel, **base}
@@ -433,7 +578,7 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
     """Plan moves. With selected (scene ids), only those move and everything else counts as staying put.
 
     decisions: {scene_id: {"action": "exclude", "studio": id, "performer": id, "folder": "rel/path", "stem": "name",
-    "accept": true, "assign": true}}. suggestions: {scene_id: [suggestion]} from outside, already normalized.
+    "new_studio": name, "new_performer": name, "accept": true, "assign": true, "create": true, "title": "..."}}. suggestions: {scene_id: [suggestion]} from outside, already normalized.
     placed: {scene_id: folder} from earlier runs.
     """
     o = check_options(options, library)
@@ -496,6 +641,9 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
                 return None
             n = performer_folder_name(id_, performers, shared)
             return folders.path(root, ([o["performer_parent"]] if o["performer_parent"] else []) + [n])
+        if kind in ("new_studio", "new_performer"):      # a name that isn't in Stash: the folder it would get if it were
+            around = o["studio_parent"] if kind == "new_studio" else o["performer_parent"]
+            return folders.path(root, ([around] if around else []) + [str(id_)])
         return folders.path(root, str(id_).split("/"))
 
     def target(scene, dec):
@@ -513,6 +661,12 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
                 if i not in table:
                     return None, "suggestion", i, f"That {kind} no longer exists", "bad_folder"
                 return folder_for(kind, i), "suggestion", f"{kind}:{i}", f'{kind.capitalize()} "{table[i]["name"]}", picked by you', None
+        for kind in ("new_studio", "new_performer"):
+            if dec.get(kind):
+                name = str(dec[kind]).strip()[:100]
+                rel = folder_for(kind, name)
+                return rel, "suggestion", f"{kind}:{name}", f'{kind[4:].capitalize()} "{name}" (not in Stash yet), picked by you', \
+                    None if rel else "bad_folder"
         sid = scene.get("studio_id")
         if sid and sid in studios:
             rel = folder_for("studio", sid)
@@ -536,7 +690,7 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
         return None, None, None, "No studio or performer set in Stash", "no_match"
 
     rows, in_place, out_of_scope, excluded = [], 0, 0, 0
-    match_cache, image_cache = {}, {}
+    match_cache, image_cache, alike_cache, all_names = {}, {}, {}, None
 
     def loose_images(folder):
         """Images in a folder that aren't a picture of one of its scenes."""
@@ -578,13 +732,24 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
                 own += [{"kind": "performer", "id": p, "name": performers[p]["name"], "confidence": 0.5,
                          "reason": "one of the scene's performers", "source": "stash"}
                         for p in scene["performer_ids"] if p in performers and p not in have]
+            if not any(s["confidence"] >= 0.7 and s["source"] == "names" for s in own):
+                all_names = all_names or Names(library)
+                have = {(s["kind"], s["id"]): s for s in own}
+                for s in spelled_like(name_texts(first, scene.get("title"), roots), all_names, alike_cache):
+                    table = studios if s["kind"] == "studio" else performers
+                    if s["kind"] == "performer" and scene.get("performer_ids") and s["id"] not in scene["performer_ids"]:
+                        continue
+                    old = have.get((s["kind"], s["id"]))
+                    if old and old["confidence"] >= s["confidence"]:
+                        continue
+                    own = [x for x in own if x is not old] + [{**s, "name": table[s["id"]]["name"]}]
             taken = {(s["kind"], s["id"]) for s in sugg}
             sugg += [s for s in own if (s["kind"], s["id"]) not in taken]
             for s in sugg:
                 s["folder"] = folder_for(s["kind"], s["id"])
-            sugg = [s for s in sugg if s["folder"]][:6]
+            sugg = sorted((s for s in sugg if s["folder"]), key=lambda s: -s["confidence"])[:6]
             # Already where a good suggestion would put it: nothing to propose.
-            if any(s["confidence"] >= 0.5 and all(is_under(d, os.path.join(root, s["folder"])) for d in dirs) for s in sugg):
+            if any(s["confidence"] >= 0.5 and s["source"] not in ("local model", SPELLING) and all(is_under(d, os.path.join(root, s["folder"])) for d in dirs) for s in sugg):
                 in_place += 1
                 continue
             if code == "no_match" and o["unsorted"] and not sugg:
@@ -593,7 +758,9 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
 
         row = {"id": sid, "title": scene.get("title") or "", "status": "move", "basis": basis, "basis_id": basis_id,
                "reason": reason, "codes": [code] if code else [], "notes": [], "suggestions": sugg,
-               "dest_folder": rel, "assign": bool(dec.get("assign")) and basis == "suggestion",
+               "dest_folder": rel, "assign": bool(dec.get("assign")) and basis == "suggestion" and not str(basis_id).startswith("new_"),
+               "create": bool(dec.get("create")) and basis == "suggestion" and str(basis_id).startswith("new_"),
+               "set_title": str(dec.get("title") or "").strip()[:200] if not scene.get("title") else "",
                "manual": basis in ("override", "suggestion"), "files": [], "duplicates": []}
         dest = os.path.join(root, *rel.split("/")) if rel else None
         for f in files:

@@ -971,3 +971,13 @@
   .og-row-actions { flex-direction: row; width: 100%; }
   .og-field { flex-wrap: wrap; }
 }
+
+/* Local model */
+.og-ai { background: rgba(179, 157, 219, 0.18); color: #d1c4e9; }
+.og-model-bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+.og-merge { border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
+.og-merge small { color: #90a4ae; }
+.og-model-form .og-field .ss-search { width: 340px; }
+.og-model-form textarea.ss-search { font-family: monospace; font-size: 11px; resize: vertical; }
+.og-model-state, .og-model-confirm { overflow-wrap: anywhere; }
+.og-model-confirm { margin: 0 0 10px; }
