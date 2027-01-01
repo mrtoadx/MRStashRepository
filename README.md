@@ -30,15 +30,17 @@ To update or remove plugins, use **Installed Plugins** on the same page: **Check
 | [MRStashVRTagger](https://github.com/mrtoadx/MRStashVRTagger) | Finds scenes that are missing the "Virtual Reality" tag or shouldn't have it. |
 | [MRStashDupManager](https://github.com/mrtoadx/MRStashDupManager) | Finds duplicate scenes by perceptual hash and shows them side by side, so you can keep the best copy. |
 | [MRStashDeviceAuth](https://github.com/mrtoadx/MRStashDeviceAuth) | Pairs VR headsets with Stash using a short code, and streams to them without giving them your API key. |
+| [MRStashReaper](https://github.com/mrtoadx/MRStashReaper) | Finds scenes rated under a threshold, optionally by tag, and sends the ones you pick to MRStashDeviceAuth's delete queue. |
 | [MRStashColdStorage](https://github.com/mrtoadx/MRStashColdStorage) | Syncs a library folder with a NAS, compressed and encrypted, or with an encrypted ZFS dataset. |
 
 ### Extra setup
 
-Every plugin except MRStashHub needs Python 3 where Stash runs. Some need a little more:
+Every plugin except MRStashHub and MRStashReaper needs Python 3 where Stash runs. Some need a little more:
 
 - **MRStashTranscode** needs `ffmpeg` and `ffprobe` on the PATH.
 - **MRStashDupManager** compares perceptual hashes, so generate those first: **Settings → Tasks → Generate**, with perceptual hashes (phash) enabled.
 - **MRStashDeviceAuth** needs the Python packages `flask`, `requests` and `pyyaml`, and port 9997 reachable from the headset. See its [install steps](https://github.com/mrtoadx/MRStashDeviceAuth#install) for Docker; skip the `git clone` step if you installed it from this source.
+- **MRStashReaper** needs MRStashDeviceAuth 0.16.0 or newer, which keeps the delete queue.
 - **MRStashColdStorage** asks for your NAS details in its window. The first save shows a recovery code once. Store it somewhere safe: a new Stash can't read the NAS without it.
 
 ## Maintaining this repository
