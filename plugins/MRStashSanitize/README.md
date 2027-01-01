@@ -81,7 +81,7 @@ Off until you turn it on. A model on a server of your own reads the names of sce
 
 1. Install [Ollama](https://ollama.com) on a computer with a good graphics card and get a model: `ollama pull gemma4:12b`. No model has been measured with this plugin yet; 8 to 12 billion parameters is a sensible start.
 2. If Ollama isn't on the same system as Stash, let it listen on the network: set the environment variable `OLLAMA_HOST=0.0.0.0` for Ollama and restart it. It has no password, so allow port 11434 in the firewall only for the computer that runs Stash.
-3. In the Organize tab, *Needs review* → *Get suggestions from a local model…*: enter the address and press **Save and test**.
+3. In the Organize tab press **Connect a local model…** (below the setup, no plan needed): enter the address and press **Save and test**.
 4. Confirm the server (Ollama doesn't say whether it is local only), tick *Use a local model*, and pick a model or leave it on automatic.
 
 | Where Stash runs | Address of Ollama |

@@ -974,6 +974,7 @@
 
 /* Local model */
 .og-ai { background: rgba(179, 157, 219, 0.18); color: #d1c4e9; }
+.og-model-entry { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 8px 0 12px; }
 .og-model-bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
 .og-merge { border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
 .og-merge small { color: #90a4ae; }
