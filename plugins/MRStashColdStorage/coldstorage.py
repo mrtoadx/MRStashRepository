@@ -1,7 +1,8 @@
 """MRStash Cold Storage engine: syncs a local folder with a NAS folder or an encrypted ZFS dataset.
 
 Standard library only, so it runs inside Stash's plugin environment and from a shell on the host.
-The Stash plugin (MRStashColdStorage.py) and the CLI at the bottom both call `run()`.
+The Stash plugin (MRStashColdStorage.py) and the CLI at the bottom both call `run()`. What differs between the two
+sides (scan, state file, moves, rules, comparison) is worked out in colddelta.py.
 
 Storage layout (everything below the storage root):
 
@@ -37,6 +38,9 @@ import zlib
 
 import coldcrypt
 import smbnas
+from colddelta import (ALLOWED, DIRECTIONS, MTIME_SLACK_NS, PART_PREFIX, STATE_FILE, ColdStorageError, Hasher,  # noqa: F401
+                       Report, STATES, State, classify, drive_warnings, find_moves, local_path, make_plan, matches, plan,
+                       scan_local, tag)
 
 try:  # Python 3.14+
     from compression import zstd as _zstd
@@ -49,20 +53,10 @@ MANIFEST = "manifest.bin"
 MANIFEST_PREV = "manifest.bin.prev"
 OBJECTS = "objects"
 LOCK = ".lock"
-STATE_FILE = ".mrstash-coldstorage.json"  # in the local folder: what was in sync after the last sync
-PART_PREFIX = ".mrcs-"                    # local temp files while downloading
 CHUNK = 1024 * 1024
 RESERVE_BYTES = 1024 ** 3                 # keep 1 GB free on either side
-MTIME_SLACK_NS = 2_000_000_000            # file systems round mtimes differently (FAT: 2 s)
 SAVE_EVERY_S = 30                         # save the manifest at least this often during a sync
 STALE_LOCK_S = 24 * 3600
-
-DIRECTIONS = ("both", "upload", "download")
-
-
-class ColdStorageError(Exception):
-    """A problem the user has to fix (settings, key, dataset); shown without a traceback."""
-
 
 FILE_ERRORS = (OSError, ColdStorageError, zlib.error, lzma.LZMAError)   # one file failed; the run goes on
 
@@ -476,8 +470,8 @@ class StorageSession:
     Otherwise checks (and if managed, unlocks and mounts) the encrypted dataset
     and takes the storage lock. On exit releases the lock and locks the dataset again if it opened it."""
 
-    def __init__(self, cfg, key_file, zfs=None, log=print):
-        self.cfg, self.key_file, self.log = cfg, key_file, log
+    def __init__(self, cfg, key_file, zfs=None, log=print, create=True):
+        self.cfg, self.key_file, self.log, self.create = cfg, key_file, log, create
         cmd = cfg.get("zfs_command") or "zfs"
         self.zfs = zfs or Zfs(cmd.split() if isinstance(cmd, str) else cmd)
         self.dataset = (cfg.get("zfs_dataset") or "").strip()
@@ -494,7 +488,7 @@ class StorageSession:
                 self._open_dataset()
                 self._check_root()
                 self.store = LocalStore(self.root)
-            check_format(self.store)
+            check_format(self.store, self.create)
             self._take_lock()
         except BaseException:
             self._close()
@@ -680,94 +674,6 @@ class Manifest:
         return {e["id"] for e in self.files.values()}
 
 
-# ── Local scan and state ───────────────────────────────────────────────────────
-
-def scan_local(local_dir):
-    """{relative posix path: (size, mtime_ns)} for every regular file, skipping our own files."""
-    files, skipped = {}, []
-    for dirpath, dirnames, filenames in os.walk(local_dir):
-        dirnames.sort()
-        for name in sorted(filenames):
-            if name == STATE_FILE or name.startswith(PART_PREFIX):
-                continue
-            full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, local_dir).replace(os.sep, "/")
-            if os.path.islink(full) or not os.path.isfile(full):
-                skipped.append(rel)
-                continue
-            st = os.stat(full)
-            files[rel] = (st.st_size, st.st_mtime_ns)
-    return files, skipped
-
-
-def load_state(local_dir):
-    try:
-        with open(os.path.join(local_dir, STATE_FILE)) as f:
-            return set(json.load(f).get("in_sync") or [])
-    except (OSError, ValueError):
-        return set()
-
-
-def save_state(local_dir, in_sync):
-    path = os.path.join(local_dir, STATE_FILE)
-    with open(path + ".part", "w") as f:
-        json.dump({"in_sync": sorted(in_sync), "saved": int(time.time())}, f)
-    os.replace(path + ".part", path)
-
-
-# ── Plan ───────────────────────────────────────────────────────────────────────
-
-def plan(local, stored, last_in_sync, direction):
-    """Decide each file's action. Pure: no I/O, so the rules are easy to test.
-
-    local: {rel: (size, mtime_ns)}; stored: {rel: manifest entry}; last_in_sync: paths that were on both
-    sides after the last sync. Returns {"upload": [...], "download": [...], "same": [...], "kept_cold":
-    [...], "skipped": [(rel, why)]}.
-
-    - Only here: upload.
-    - Only in storage: download. In two-way sync, a file that was in sync last time and is gone locally
-      now was deleted here on purpose, so it stays in storage only ("kept_cold"). Download from storage
-      restores those too. Deletions are never mirrored to the storage.
-    - Both: same size and mtime (within MTIME_SLACK_NS) is in sync; otherwise the newer side wins.
-      Same mtime but another size is a conflict and is skipped. A one-way run never overwrites the newer
-      side.
-    """
-    if direction not in DIRECTIONS:
-        raise ColdStorageError(f"unknown direction {direction!r}")
-    up_ok, down_ok = direction in ("both", "upload"), direction in ("both", "download")
-    out = {"upload": [], "download": [], "same": [], "kept_cold": [], "skipped": []}
-    for rel in sorted(set(local) | set(stored)):
-        lo, st = local.get(rel), stored.get(rel)
-        if st is None:
-            if up_ok:
-                out["upload"].append(rel)
-            continue
-        if lo is None:
-            if direction == "both" and rel in last_in_sync:
-                out["kept_cold"].append(rel)
-            elif down_ok:
-                out["download"].append(rel)
-            continue
-        size, mtime = lo
-        diff = mtime - st["mtime_ns"]
-        if abs(diff) <= MTIME_SLACK_NS:
-            if size == st["size"]:
-                out["same"].append(rel)
-            else:
-                out["skipped"].append((rel, "conflict: same time, different size"))
-        elif diff > 0:
-            if up_ok:
-                out["upload"].append(rel)
-            else:
-                out["skipped"].append((rel, "newer here; not overwritten by a download"))
-        else:
-            if down_ok:
-                out["download"].append(rel)
-            else:
-                out["skipped"].append((rel, "newer in storage; not overwritten by an upload"))
-    return out
-
-
 # ── Run ────────────────────────────────────────────────────────────────────────
 
 def _free(path):
@@ -785,12 +691,37 @@ class Syncer:
         self.last_save = time.monotonic()
 
     def checkpoint(self, force=False):
-        if force or time.monotonic() - self.last_save >= SAVE_EVERY_S:
+        """Save the manifest when it's time, then delete the objects it no longer needs. True when it did."""
+        due = force or time.monotonic() - self.last_save >= SAVE_EVERY_S
+        if due:
             self.manifest.save()
             self.last_save = time.monotonic()
             for oid in self.garbage:
                 _unlink_quietly(self.store, object_rel(oid))
             self.garbage = []
+        return due
+
+    def delete(self, rels):
+        """Delete stored files for good. The manifest goes first, so it never names an object that's gone. Saving it
+        once more afterwards makes manifest.bin.prev one without them too. Returns how many objects wouldn't go
+        (unreferenced now: Clean up storage removes them)."""
+        gone = [self.manifest.files.pop(rel)["id"] for rel in rels]
+        self.manifest.save()
+        left = 0
+        for i, oid in enumerate(gone):
+            self.progress(i, len(gone), "deleting from storage")
+            try:
+                self.store.unlink(object_rel(oid))
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                if getattr(e, "lost", False):
+                    left += len(gone) - i
+                    self.log(f"The storage went away while deleting: {e}", "e")
+                    return left
+                left += 1
+        self.manifest.save()
+        return left
 
     def read_object(self, rel, oid, codec, enc, dst=None):
         """Decrypt (when enc) and decompress a stored file into dst (None: only hash it) -> (sha256, size)."""
@@ -855,14 +786,21 @@ class Syncer:
 
     def orphans(self):
         """Objects in the storage that the manifest doesn't reference (an interrupted run leaves these)."""
-        ids, found = self.manifest.ids(), []
+        return self.objects()[0]
+
+    def objects(self):
+        """(unreferenced objects, how many objects the manifest names that aren't there)"""
+        ids, found, here = self.manifest.ids(), [], set()
         if self.store.exists(OBJECTS):
             for sub in sorted(self.store.listdir(OBJECTS)):
                 if sub.startswith("@"):           # Synology's own folders
                     continue
-                found += [f"{OBJECTS}/{sub}/{n}" for n in sorted(self.store.listdir(f"{OBJECTS}/{sub}"))
-                          if n not in ids and not n.startswith("@")]
-        return found
+                for n in sorted(self.store.listdir(f"{OBJECTS}/{sub}")):
+                    if n in ids:
+                        here.add(n)
+                    elif not n.startswith("@"):
+                        found.append(f"{OBJECTS}/{sub}/{n}")
+        return found, len(ids - here)
 
 
 def _ends_run(e):
@@ -870,10 +808,18 @@ def _ends_run(e):
     return getattr(e, "lost", False) or isinstance(e, ColdStorageError) and "not enough room" in str(e)
 
 
-def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=()):
-    """One cold storage run. mode: preview | sync | upload | download | check | verify | cleanup.
+DIRECTION_OF = {"sync": "both", "preview": "both", "upload": "upload", "download": "download"}
+READ_ONLY = ("preview", "compare")
+
+
+def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=(), selection=None, confirmed=False,
+        drive_ok=False):
+    """One cold storage run. mode: preview | sync | upload | download | check | verify | cleanup | compare, or with a
+    selection (Report.selection) keep | restore | delete. delete also needs confirmed, and drive_ok when files may be
+    missing because a drive isn't mounted.
     cfg keys: local_dir, nas_path + nas_user + nas_password (a NAS; wins over the ZFS keys), storage_path, zfs_dataset, zfs_manage, zfs_keep_unlocked, zfs_command, key_file,
-    compression, compression_level, skip_verify. Returns a summary dict (no opaque ids in it)."""
+    compression, compression_level, skip_verify, report_file (the comparison, rewritten by every run that looks at both
+    sides except preview), hash_cache. Returns a summary dict (no opaque ids in it)."""
     local_dir = (cfg.get("local_dir") or "").strip()
     if not local_dir or not os.path.isabs(local_dir):
         raise ColdStorageError("set Folder to store: the absolute path of the folder to sync")
@@ -888,10 +834,17 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=()):
     nas = bool((cfg.get("nas_path") or "").strip())
     storage = "" if nas else (cfg.get("storage_path") or "").strip()
     key = read_key_file(key_file, [local_dir] + ([storage] if storage else []) + list(forbidden_dirs))
-    direction = {"sync": "both", "preview": "both", "upload": "upload", "download": "download"}.get(mode)
+    direction = DIRECTION_OF.get(mode)
     progress = progress or (lambda done, total, msg: None)
+    if mode in ALLOWED:
+        if not selection or selection.get("action") != mode:
+            raise ColdStorageError("nothing was selected")
+        if selection["local_dir"] != local_dir:
+            raise ColdStorageError("the folder to store has changed since the comparison; compare again")
+        if mode == "delete" and not confirmed:
+            raise ColdStorageError("deleting from the storage wasn't confirmed")
 
-    with StorageSession(cfg, key_file, zfs=zfs, log=log) as session:
+    with StorageSession(cfg, key_file, zfs=zfs, log=log, create=mode not in READ_ONLY) as session:
         store, root = session.store, session.root
         if nas:
             pass
@@ -906,8 +859,10 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=()):
                    "stored_compressed_bytes": sum(e["stored"] for e in s.manifest.files.values())}
 
         if mode in ("check", "verify", "cleanup"):
-            orphans = s.orphans()
-            summary["orphans"] = len(orphans)
+            orphans, absent = s.objects()
+            summary["orphans"], summary["missing_objects"] = len(orphans), absent
+            if absent:
+                log(f"{absent} stored files are in the manifest but their objects are gone", "w")
             summary["storage_free_bytes"] = store.free()
             if mode == "verify":
                 bad, total = [], len(s.manifest.files)
@@ -931,73 +886,238 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=()):
                 log(f"Removed {len(orphans)} unreferenced objects")
             return summary
 
-        local, skipped_links = scan_local(local_dir)
-        last = load_state(local_dir)
-        p = plan(local, s.manifest.files, last, direction)
-        summary.update({k: len(v) for k, v in p.items()})
-        summary["upload_bytes"] = sum(local[r][0] for r in p["upload"])
-        summary["download_bytes"] = sum(s.manifest.files[r]["size"] for r in p["download"])
-        summary["skipped_detail"] = p["skipped"][:200] + [(r, "symlink or special file") for r in skipped_links[:50]]
-        summary["pending"] = {"upload": p["upload"][:500], "download": p["download"][:500]}
-        if mode == "preview":
+        if mode in ALLOWED and selection["storage"] != store.name:
+            raise ColdStorageError("the storage has changed since the comparison; compare again")
+        look = Look(s, cfg, log, progress)
+        summary.update(look.warn())
+        if mode == "compare":
+            rows = look.report(save=True)
+            summary["counts"] = rows.counts()
             return summary
-
-        total, done, errors, uploaded, downloaded = len(p["upload"]) + len(p["download"]), 0, [], [], []
-        try:
-            for rel in p["upload"]:
-                progress(done, total, f"uploading {rel}")
-                try:
-                    why = s.upload(rel, local[rel])
-                    if why:
-                        summary["skipped_detail"].append((rel, why))
-                    else:
-                        uploaded.append(rel)
-                        log(f"Uploaded {rel}", "d")
-                except FILE_ERRORS as e:
-                    errors.append((rel, str(e)))
-                    log(f"Upload failed for {rel}: {e}", "e")
-                    if _ends_run(e):
-                        break
-                done += 1
-                s.checkpoint()
-            for rel in p["download"]:
-                progress(done, total, f"downloading {rel}")
-                try:
-                    s.download(rel)
-                    downloaded.append(rel)
-                    log(f"Downloaded {rel}", "d")
-                except FILE_ERRORS as e:
-                    errors.append((rel, str(e)))
-                    log(f"Download failed for {rel}: {e}", "e")
-                    if _ends_run(e):
-                        break
-                done += 1
-        finally:
-            s.checkpoint(force=True)
-        progress(total, total, "done")
-
-        # what's on both sides now: the base for spotting local deletions next time
-        now_local, _ = scan_local(local_dir)
-        in_sync = set()
-        for rel, e in s.manifest.files.items():
-            lo = now_local.get(rel)
-            if lo and lo[0] == e["size"] and abs(lo[1] - e["mtime_ns"]) <= MTIME_SLACK_NS:
-                in_sync.add(rel)
-        save_state(local_dir, in_sync)
-
-        summary.update({"uploaded": len(uploaded), "downloaded": len(downloaded),
-                        "downloaded_paths": downloaded[:500], "errors": errors[:200],
-                        "stored_files": len(s.manifest.files),
+        if mode in ALLOWED:
+            _run_selection(s, look, mode, selection, drive_ok, summary)
+        else:
+            if not _run_plan(s, look, mode, direction, summary):
+                return summary
+        progress(1, 1, "done")
+        summary.update({"stored_files": len(s.manifest.files),
                         "stored_bytes": sum(e["size"] for e in s.manifest.files.values()),
                         "stored_compressed_bytes": sum(e["stored"] for e in s.manifest.files.values())})
         return summary
+
+
+class Look:
+    """Both sides as they are now: the scan, the state file and the files that were moved."""
+
+    def __init__(self, syncer, cfg, log, progress):
+        self.s, self.cfg, self.log, self.progress = syncer, cfg, log, progress
+        self.local_dir = syncer.local_dir
+        last = Report.load(cfg.get("report_file"))
+        self.noticed = last.noticed() if last and last.data.get("local_dir") == self.local_dir else {}
+        self.state = State(self.local_dir)
+        self.scan = scan_local(self.local_dir)
+        self.find()
+
+    def find(self):
+        """Look for moved files."""
+        self.hasher = Hasher(self.local_dir, self.cfg.get("hash_cache"), self.progress)
+        self.found = find_moves(self.scan, self.s.manifest.files, self.state, self.hasher)
+        self.hasher.save()
+
+    def warn(self):
+        """Log and return what the user should know before trusting "missing"."""
+        out = {}
+        if self.scan.linked:
+            out["linked_folders"] = self.scan.linked[:50]
+            self.log(f"{len(self.scan.linked)} linked folders (symlinks) aren't followed: their files aren't stored", "w")
+        if self.scan.unreadable:
+            out["unreadable_folders"] = self.scan.unreadable[:50]
+            self.log(f"{len(self.scan.unreadable)} folders can't be read: their files were left alone", "w")
+        if self.warnings():
+            out["drive_warning"] = True
+            self.log("Many files that were stored from here, or a whole folder of them, are missing. If that's "
+                     "unexpected, check that every drive is mounted", "w")
+        if not self.state.found and self.s.manifest.files:
+            out["no_history"] = True
+            self.log("No record of earlier syncs in the local folder, so files only in the storage have an unknown "
+                     "history; a sync downloads them", "w")
+        return out
+
+    def rows(self):
+        return classify(self.scan, self.s.manifest.files, self.state, self.found, self.hasher.failed, self.noticed)
+
+    def warnings(self):
+        return drive_warnings(self.rows(), self.scan)
+
+    def report(self, save=False):
+        r = Report.build(self.local_dir, self.s.store.name, self.rows(), self.scan, self.state.found)
+        if save and self.cfg.get("report_file"):
+            r.save(self.cfg["report_file"])
+        return r
+
+    def finish(self):
+        """After a run that changed something: what's on both sides now, in the state file and the comparison."""
+        self.scan = scan_local(self.local_dir)
+        self.state.refresh(self.scan, self.s.manifest.files, self.noticed)
+        self.state.save()
+        if self.cfg.get("report_file"):
+            self.find()
+            self.report(save=True)
+
+
+def _run_plan(s, look, mode, direction, summary):
+    """preview, sync, upload and download. False when there's nothing to finish (preview)."""
+    log, progress, state, local, moves = s.log, s.progress, look.state, look.scan.files, look.found.moves
+    p, after = make_plan(look.scan, s.manifest.files, state, direction, look.found, look.hasher.failed)
+    applies = direction != "download"           # a download never changes stored paths
+    targets = set(moves.values()) if applies else set()
+    p["same"] = [r for r in p["same"] if r not in targets]
+    summary.update({k: len(v) for k, v in p.items()})
+    summary["moved"] = len(targets)
+    summary["moves"] = [f"{old} -> {new}" for old, new in sorted(moves.items())][:500] if applies else []
+    summary["upload_bytes"] = sum(local[r][0] for r in p["upload"])
+    summary["download_bytes"] = sum(s.manifest.files[r]["size"] for r in p["download"])
+    detail = p["skipped"][:200] + [(r, "symlink or special file") for r in sorted(look.scan.skipped)[:50]]
+    summary["skipped_detail"] = detail + [(r, "linked folder, not followed") for r in look.scan.linked[:50]]
+    summary["pending"] = {"upload": p["upload"][:500], "download": p["download"][:500]}
+    if mode == "preview":
+        return False
+
+    if targets:
+        s.manifest.files = after
+        s.checkpoint(force=True)
+        for new in targets:
+            state.mark(new)
+        log(f"Followed {len(targets)} moved files")
+
+    total, done, errors, uploaded, downloaded = len(p["upload"]) + len(p["download"]), 0, [], [], []
+    try:
+        for rel in p["upload"]:
+            progress(done, total, f"uploading {rel}")
+            try:
+                why = s.upload(rel, local[rel])
+                if why:
+                    summary["skipped_detail"].append((rel, why))
+                else:
+                    uploaded.append(rel)
+                    state.mark(rel)
+                    log(f"Uploaded {rel}", "d")
+            except FILE_ERRORS as e:
+                errors.append((rel, str(e)))
+                log(f"Upload failed for {rel}: {e}", "e")
+                if _ends_run(e):
+                    break
+            done += 1
+            if s.checkpoint():
+                state.save()
+        for rel in p["download"]:
+            progress(done, total, f"downloading {rel}")
+            if not _download(s, state, rel, downloaded, errors):
+                break
+            done += 1
+    finally:
+        try:
+            s.checkpoint(force=True)
+        finally:
+            state.save()           # also when the run fails: what was synced counts as having been here
+    look.finish()
+    summary.update({"uploaded": len(uploaded), "downloaded": len(downloaded), "downloaded_paths": downloaded[:500],
+                    "errors": errors[:200]})
+    return True
+
+
+def _download(s, state, rel, downloaded, errors):
+    """Download one file for a run. False: no use going on."""
+    try:
+        s.download(rel)
+        downloaded.append(rel)
+        state.mark(rel)
+        s.log(f"Downloaded {rel}", "d")
+    except FILE_ERRORS as e:
+        errors.append((rel, str(e)))
+        s.log(f"Download failed for {rel}: {e}", "e")
+        if _ends_run(e):
+            return False
+    if time.monotonic() - state.last_write >= SAVE_EVERY_S:
+        state.save()
+    return True
+
+
+def _run_selection(s, look, action, selection, drive_ok, summary):
+    """keep, restore or delete the selected files. Each one is checked again first: what changed since the comparison
+    is skipped and reported."""
+    state, skipped, todo = look.state, [], []
+    if action == "delete":
+        known = {(w["kind"], w.get("folder")) for w in selection["warnings"]}
+        now = look.warnings()
+        if any((w["kind"], w.get("folder")) not in known for w in now):
+            raise ColdStorageError("more files are missing here than at the comparison; a drive may not be mounted. "
+                                   "Nothing was deleted: compare again")
+        if now and not drive_ok:
+            raise ColdStorageError("many files are missing here at once; a drive may not be mounted. Nothing was "
+                                   "deleted: confirm that the files are really gone")
+
+    def changed(row):
+        rel, entry = row["path"], s.manifest.files.get(row["path"])
+        if not entry:
+            return "no longer in the storage under this name"
+        if tag(entry) != row["tag"]:
+            return "stored again since the comparison"
+        lo = look.scan.files.get(rel)
+        if row["state"] == "newer_there":
+            try:
+                st = os.stat(local_path(s.local_dir, rel))
+            except OSError:
+                return "deleted here since the comparison"
+            return None if [st.st_size, st.st_mtime_ns] == list(row["local"]) else "changed here since the comparison"
+        if lo or os.path.lexists(local_path(s.local_dir, rel)):
+            return "it's back in the local folder"
+        if rel in look.found.moves:
+            return f"it's here as {look.found.moves[rel]}"
+        return look.scan.blocked(rel)
+
+    for row in selection["rows"]:
+        why = changed(row) if row["state"] in ALLOWED[action] else "can't be done for this file"
+        if why:
+            skipped.append((row["path"], why))
+        else:
+            todo.append(row)
+    sizes = {r["path"]: s.manifest.files[r["path"]]["size"] for r in todo}
+    done, errors = [], []
+    if action == "keep":
+        for row in todo:
+            state.keep(row["path"], row.get("since"))
+            done.append(row["path"])
+    elif action == "delete" and todo:
+        s.log(f"Deleting {len(todo)} files ({sum(sizes.values())} bytes) from the storage")
+        summary["left_objects"] = s.delete([row["path"] for row in todo])
+        done = [row["path"] for row in todo]
+    elif action == "restore":
+        try:
+            for i, row in enumerate(todo):
+                s.progress(i, len(todo), f"downloading {row['path']}")
+                why = changed(row)            # a long restore: look once more
+                if why:
+                    skipped.append((row["path"], why))
+                elif not _download(s, state, row["path"], done, errors):
+                    break
+        finally:
+            state.save()
+        summary.update({"downloaded": len(done), "downloaded_paths": done[:500]})
+    look.finish()
+    summary.update({"action_files": len(done), "action_bytes": sum(sizes[r] for r in done), "selected": len(selection["rows"]),
+                    "not_done": len(skipped), "skipped_detail": skipped[:200], "errors": errors[:200]})
+    if skipped:
+        s.log(f"{len(skipped)} of the selected files changed since the comparison and were skipped", "w")
 
 
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="MRStash Cold Storage: sync a folder with a NAS or an encrypted ZFS dataset")
-    ap.add_argument("mode", choices=["preview", "sync", "upload", "download", "check", "verify", "cleanup"])
+    ap.add_argument("mode", choices=["preview", "sync", "upload", "download", "check", "verify", "cleanup", "compare",
+                                     "keep", "restore", "delete"],
+                    help="keep, restore and delete work on files picked from the last compare (--state, --search, --path)")
     ap.add_argument("--local", required=True, help="local folder to sync")
     ap.add_argument("--nas", default="", help=r"NAS network path, e.g. \\192.168.1.20\stash-cold")
     ap.add_argument("--user", default="", help="NAS user name")
@@ -1011,6 +1131,17 @@ def main(argv=None):
     ap.add_argument("--compression", default="gzip", choices=codecs_available())
     ap.add_argument("--level", default="")
     ap.add_argument("--skip-verify", action="store_true")
+    pick = ap.add_argument_group("comparison")
+    pick.add_argument("--report", default="", help="file for the comparison: compare writes it, the actions read it")
+    pick.add_argument("--state", action="append", choices=STATES, help="only files in this state; can be repeated")
+    pick.add_argument("--search", default="", help="only paths with this text in them")
+    pick.add_argument("--path", action="append", help="only this path, as compare shows it; can be repeated")
+    pick.add_argument("--sort", default="path", choices=["path", "size", "date"])
+    pick.add_argument("--desc", action="store_true")
+    pick.add_argument("--limit", type=int, default=100, help="how many files compare lists (0: all)")
+    pick.add_argument("--yes", action="store_true", help="delete: really delete the picked files from the storage")
+    pick.add_argument("--drive-ok", action="store_true",
+                      help="delete: go on although a drive may not be mounted (see the comparison's warnings)")
     a = ap.parse_args(argv)
     password = ""
     if a.password_file:
@@ -1019,13 +1150,42 @@ def main(argv=None):
     cfg = {"nas_path": a.nas, "nas_user": a.user, "nas_password": password,
            "local_dir": a.local, "storage_path": a.storage, "zfs_dataset": a.dataset, "key_file": a.key_file,
            "zfs_manage": a.manage, "zfs_keep_unlocked": a.keep_unlocked, "zfs_command": a.zfs_command,
-           "compression": a.compression, "compression_level": a.level, "skip_verify": a.skip_verify}
+           "compression": a.compression, "compression_level": a.level, "skip_verify": a.skip_verify,
+           "report_file": os.path.abspath(a.report) if a.report else ""}
 
     def log(msg, level="i"):
         print(("" if level in "id" else level.upper() + ": ") + msg, file=sys.stderr)
 
+    def picked(report):
+        ids = report.select(a.state, a.search, a.sort, a.desc)
+        return [i for i in ids if not a.path or report.rows[i]["path"] in a.path]
+
     try:
-        summary = run(cfg, a.mode, log=log)
+        if a.mode in (*ALLOWED, "compare") and not a.report:
+            raise ColdStorageError("give --report FILE, outside the folder to store")
+        if a.report and _inside(cfg["report_file"], a.local):
+            raise ColdStorageError("keep the --report file outside the folder to store")
+        selection = None
+        if a.mode in ALLOWED:
+            report = Report.load(cfg["report_file"])
+            if not report:
+                raise ColdStorageError("no comparison there; run compare first")
+            if not (a.state or a.search or a.path):
+                raise ColdStorageError("say which files: --state, --search or --path")
+            selection = report.selection(a.mode, picked(report))
+            if a.mode == "delete" and not a.yes:
+                print(json.dumps({k: selection[k] for k in ("action", "files", "bytes", "ignored", "unknown", "warnings")},
+                                 indent=2))
+                log("Nothing was deleted. The storage may hold the ONLY copy of these files: add --yes to delete them"
+                    + (", and --drive-ok if every drive is mounted" if selection["warnings"] else ""), "w")
+                return 1
+        summary = run(cfg, a.mode, log=log, selection=selection, confirmed=a.yes, drive_ok=a.drive_ok)
+        if a.mode == "compare":
+            report = Report.load(cfg["report_file"])
+            ids = picked(report)
+            shown = ids[:a.limit] if a.limit > 0 else ids
+            summary.update(warnings=report.data["warnings"], matching=len(ids),
+                           files=[{k: v for k, v in report.rows[i].items() if k not in ("tag", "local")} for i in shown])
     except (ColdStorageError, smbnas.NasError) as e:
         log(str(e), "e")
         return 1

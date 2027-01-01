@@ -12,7 +12,7 @@ Open **Cold Storage** (MRStash logo menu, the navbar icon, or the button under S
 | Field | Example | Notes |
 |---|---|---|
 | Network path | `\\192.168.1.20\stash-cold` | The shared folder's name, not `volume1`. A folder inside it works too (`\\nas\backup\stash`) and is made when missing. Must be empty the first time |
-| Folder to store | `/data/archive` | The library folder, as Stash sees it |
+| Folder to store | `/data/archive` | The library folder, as Stash sees it. **Browse…** picks it from the folders on the Stash server (in Docker: inside the container); typing or pasting the path works too |
 | User, Password | | A NAS user with read and write access to that shared folder |
 
 **Save and test** logs in, writes, reads back and deletes a file. The first save makes the encryption key and shows
@@ -30,24 +30,90 @@ Part of the MRStash plugins, published through [MRStashRepository](https://githu
 
 | Task (Settings → Tasks, or the Cold Storage window) | `args.mode` | What happens |
 |---|---|---|
-| **Sync with storage** | `sync` | Two-way: uploads files new or changed here, downloads files new to this folder or newer in the storage. A file deleted here since the last sync stays in the storage only. |
-| Upload to storage | `upload` | Uploads new and changed files. Never touches local files. |
+| **Sync with storage** | `sync` | Two-way: uploads files new or changed here, downloads files new to this folder or newer in the storage. A file moved or renamed here is moved in the storage too, without a new upload. A file deleted here stays in the storage only. |
+| Upload to storage | `upload` | Uploads new and changed files and follows moved ones. Never touches local files. |
 | Download from storage | `download` | Restores every stored file that's missing here or newer in the storage, then starts a Stash scan of the folder. |
-| Preview sync | `preview` | Lists what a sync would upload and download. Changes nothing. |
-| Check storage | `check` | Key file, dataset, manifest, free space, unreferenced objects. |
+| Preview sync | `preview` | Lists what a sync would upload, download and move (`old path -> new path`). Changes nothing. |
+| Compare with storage | `compare` | Works out the state of every file for the **Compare** view. Changes nothing on either side. |
+| Check storage | `check` | Key file, dataset, manifest, free space, unreferenced and missing objects. |
 | Verify stored files | `verify` | Decompresses every object and checks its SHA-256. Reads the whole storage. |
 | Clean up storage | `cleanup` | Deletes objects the manifest doesn't reference (left by an interrupted sync). |
 
-Rules, per file (`plan()` in `coldstorage.py`):
+Rules, per file (`plan()` in `colddelta.py`):
 
 - Same size and mtime (within 2 s) on both sides: in sync. Otherwise the newer mtime wins. Same mtime but
   another size is a conflict and is skipped (shown in the window).
 - A one-way task never overwrites the newer side.
-- **Deletions are never mirrored to the storage.** To offload a file: sync, then delete it locally; the next
-  sync remembers it was in sync before (`.mrstash-coldstorage.json` in the local folder) and leaves it cold.
-  *Download from storage* brings everything back.
+- **Deletions are never mirrored to the storage.** To offload a file: sync, then delete it locally. It stays in the
+  storage only, through any number of syncs, until you restore it (*Restore selected* in Compare, or *Download from
+  storage* for everything). Only *Delete from storage* in Compare removes it there.
 - A changed file gets a new object; the old object is deleted only after the manifest that no longer needs it
   is saved.
+
+### Moved and renamed files
+
+Reorganize the folder as you like: with MRStashSanitize, by hand or with any other tool. A stored file that's missing
+under its old path and turns up under a new one keeps its object; only the path and date in the manifest change (an
+object's encryption is bound to its random id, not to the path).
+
+- A move is recognized by content: same size first, then the SHA-256 of the local file. The date doesn't matter.
+  Only files that could be a move are read; the plugin remembers their hashes, so a Compare, a Preview and the sync
+  after them read them once.
+- **Sync** and **Upload** apply moves. **Preview** and **Compare** show them. **Download** never changes stored paths:
+  it leaves both names of a moved file alone and says so, instead of downloading a second copy.
+- A copy isn't a move while the original is still here. Chains, swapped names, and a new file under the old name work.
+- Identical files: those with the same file name go together, the rest only when as many are missing as are new.
+  Otherwise it's unclear which one moved: the new ones are uploaded and the old object stays (*Deleted here*).
+- A file moved over the name of another stored file isn't followed. Newer than that file, it's uploaded and replaces
+  it, as any changed file does. Older, it's a conflict and both sides stay as they are.
+- Two names swapped between files of the same size with the same date (within 2 s) look unchanged and aren't noticed.
+- Several machines on one storage: a file another machine moved is skipped there (*Moved in storage*) until you move
+  it on that machine too. It's neither uploaded under its old name nor moved back.
+
+### What this machine remembers
+
+`.mrstash-coldstorage.json` in the local folder holds what was in sync here, what was deleted here (when that was first
+noticed, and whether you chose to keep it in the storage only) and what has an unknown history. Files written by earlier
+versions are read. Without it (a new Stash, or a lost file) nothing is called deleted: files only in the storage have an
+*unknown history*, and a sync downloads them, as a new Stash needs. Versions before 1.3 forgot a deleted file one sync
+after the deletion, so after updating, files you had offloaded can show up like that once: open Compare and choose
+*Keep in storage only* **before the next sync** if you don't want them back.
+
+## Compare
+
+**Compare** in the Cold Storage window shows every file's state, with a filter per state, a path search, sorting and
+pages. The list is from the time it shows (each sync refreshes it too); **Compare now** looks again.
+
+| State | Meaning |
+|---|---|
+| Deleted here | Was in sync on this machine, gone now; with the day that was first noticed |
+| Moved here | Old path → new path; the next sync records it |
+| New here, Changed here, Newer in storage, Conflict, In sync | As in the rules above |
+| Storage only (kept) | You chose *Keep in storage only* |
+| Storage only, never here | Stored by another machine |
+| Storage only, history unknown | No record of it on this machine |
+| Moved in storage | Another machine moved it |
+| Can't check | Behind a symlinked folder, or in one that can't be read. Left alone by every task |
+
+Select files (or everything the filter matches), then:
+
+- **Keep in storage only:** marks them as reviewed. They leave *Deleted here* and get their own filter.
+- **Restore selected:** downloads just those, with the same checks as a download, then starts a Stash scan.
+- **Delete from storage:** only for files that aren't here. It asks first, with the number and size. The storage may hold
+  the **only copy**, and there's no undo.
+
+Each file is checked again when the task runs. One that came back, was stored again or was moved in the meantime is
+skipped and listed.
+
+**An unmounted drive looks like deleted files.** When 20 % or more of the stored files (at least 10), all of them, or
+everything from one top-level folder is missing, Compare warns, and deleting needs a second confirmation. If more goes
+missing between the comparison and the deletion, nothing is deleted. Files you chose to keep don't count. Symlinked
+folders aren't followed, and the window and the log say so.
+
+**After a deletion** the manifest is saved first, then the objects are deleted, then the manifest is saved again so that
+`manifest.bin.prev` doesn't name them either. An older copy of the manifest (a snapshot, a backup) still does: after
+putting one back, those files are listed but can't be restored, and **Check** counts them as missing objects. If the
+deletion is interrupted, *Clean up storage* removes what's left.
 
 ### Safety
 
@@ -96,8 +162,12 @@ Rules, per file (`plan()` in `coldstorage.py`):
   read the mountpoint can decompress objects (but not tell which is which). With *Unlock the dataset* on,
   the plugin locks it again after each task.
 - What still leaks: object sizes (roughly the compressed file sizes) and the number of files.
-- `assets/coldstorage_status.json` (served by Stash to logged-in users, read by the window) holds counts,
-  local paths and errors, never the key or object ids.
+- `assets/coldstorage_status.json` (served by Stash to logged-in users, read by the window) holds counts, errors and up
+  to 500 local paths per list of the last run, never the key or object ids. A comparison puts only counts there, and
+  the names of linked or unreadable folders.
+- The full comparison (`compare.json`), the hashes of files that could be moves (`hashes.json`) and a selection waiting for
+  its task (`selection-<random>.json`, used once) are 0600 files next to the NAS password. The window gets one page at a
+  time through `runPluginOperation`; no argument is used as a path. Only a random token goes into Stash's task arguments.
 
 ## Design choices
 
@@ -173,6 +243,19 @@ python3 coldstorage.py preview|sync|upload|download|check|verify|cleanup \
 For a NAS, give `--nas '\\192.168.1.20\stash-cold' --user NAME --password-file FILE` instead of `--dataset`, with the
 plugin's `coldstorage.key` as `--key-file`. It prints a JSON summary and exits 1 on errors.
 
+The Compare view's actions, with the comparison in a file of your choice outside the local folder:
+
+```sh
+python3 coldstorage.py compare <as above> --report ~/compare.json --state deleted --sort size --desc
+python3 coldstorage.py keep    <as above> --report ~/compare.json --state deleted --search "Old Studio/"
+python3 coldstorage.py restore <as above> --report ~/compare.json --path "Old Studio/clip.mp4"
+python3 coldstorage.py delete  <as above> --report ~/compare.json --state deleted        # shows count and size only
+python3 coldstorage.py delete  <as above> --report ~/compare.json --state deleted --yes  # deletes
+```
+
+`--state` (`deleted`, `kept`, `storage_new`, `unknown`, `moved`, `new_here`, …) and `--path` can be repeated; `--limit 0`
+lists everything. `--drive-ok` is the second confirmation when a drive may not be mounted.
+
 ## Tests
 
 ```sh
@@ -185,14 +268,20 @@ compression round trips for every codec, no names in the storage, the sync rules
 deletions staying cold, damaged objects, key file checks, dataset states and the status file. Checked by
 hand on 2026-12-23 against Stash v0.32 in a throwaway container: settings, tasks, sync, restore with name
 and mtime, the scan after download, verify. The NAS form, test and sync were checked the same way in a browser.
+`tests/test_delta.py` covers deletions, moves, states, the actions and the unmounted-drive check; `tests/test_compare_window.py`
+the Compare view in a headless Chrome. Checked on 2027-01-01 against Stash v0.32.1 in a throwaway container with made-up
+files: sync, a move through Stash's `moveFiles`, a renamed folder, deletions, keep, restore, delete and a missing drive.
+`tests/test_folders.py` covers the folder browser: the listing, and the window in a headless Chrome (skipped when there
+is none; `COLDSTORAGE_CHROME` names one).
 
 ## Files
 
 | File | What |
 |---|---|
 | `MRStashColdStorage.yml` | Plugin manifest: tasks |
-| `MRStashColdStorage.py` | Raw-interface task entry: the form's operations (settings, save, test, restore key), reads settings, runs the engine, writes the status file, starts the scan |
-| `coldstorage.py` | Engine and CLI: sealing, encryption, compression, NAS and ZFS session, plan, sync |
+| `MRStashColdStorage.py` | Raw-interface task entry: the form's operations (settings, save, test, restore key, folder list, comparison pages and selections), reads settings, runs the engine, writes the status file, starts the scan |
+| `coldstorage.py` | Engine and CLI: sealing, encryption, compression, NAS and ZFS session, sync, actions on a selection |
+| `colddelta.py` | What differs: local scan, state file, moves, sync rules (`plan`), comparison, unmounted-drive check |
 | `smbnas.py` | SMB2 client (standard library only) and the NAS store |
 | `coldcrypt.py` | AES-256-GCM and recovery codes; the same file as GenHub's `genhub/coldcrypt.py` |
 | `MRStashColdStorage.js` / `.css` | The Cold Storage window and MRStashHub entry (`coldstorage`, order 70, `#mcs-nav-btn`) |

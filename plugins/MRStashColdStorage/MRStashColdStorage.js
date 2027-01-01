@@ -3,8 +3,9 @@
 
   // MRStash Cold Storage: one window with the NAS form (the same fields and buttons as GenHub's Cold storage
   // card), the task buttons and the last run's status. The work happens in the plugin's Python: the form talks to
-  // it through runPluginOperation (settings, save, test, restore_key), the buttons start its tasks, and the status
-  // is /plugin/MRStashColdStorage/assets/coldstorage_status.json.
+  // it through runPluginOperation (settings, save, test, restore_key, folders), the buttons start its tasks, and the status
+  // is /plugin/MRStashColdStorage/assets/coldstorage_status.json. The Compare view pages through the last comparison
+  // with the operations compare_rows and compare_prepare.
 
   const PLUGIN_ID = "MRStashColdStorage";
   const PluginApi = window.PluginApi;
@@ -12,7 +13,7 @@
 
   const ACTIONS = [
     { task: "Sync with storage", label: "Sync now", primary: true,
-      help: "Upload new and changed files, download files new or newer in the storage." },
+      help: "Upload new and changed files, follow moved ones, download files new or newer in the storage." },
     { task: "Preview sync", label: "Preview", help: "What a sync would do, without changing anything." },
     { task: "Download from storage", label: "Restore all", help: "Brings back every stored file missing here, then scans." },
     { task: "Upload to storage", label: "Upload only", more: true, help: "Never changes local files." },
@@ -37,6 +38,16 @@
         runPluginTask(plugin_id: $plugin_id, task_name: $task_name)
       }`,
       { plugin_id: PLUGIN_ID, task_name: taskName }
+    );
+  }
+
+  // A selection from the Compare view. Without a task name: it's no task to start from Stash's Tasks page.
+  function runSelection(description, args) {
+    return gql(
+      `mutation RunPluginTask($plugin_id: ID!, $description: String, $args_map: Map) {
+        runPluginTask(plugin_id: $plugin_id, description: $description, args_map: $args_map)
+      }`,
+      { plugin_id: PLUGIN_ID, description, args_map: { mode: "apply_selection", ...args } }
     );
   }
 
@@ -117,17 +128,107 @@
       ...(s.storage ? [["Storage", s.storage]] : []),
       ["In storage", `${s.stored_files} files, ${bytes(s.stored_bytes)} → ${bytes(s.stored_compressed_bytes)} compressed`],
     ];
-    if (s.upload != null) rows.push(["Plan", `${s.upload} to upload (${bytes(s.upload_bytes)}), ${s.download} to download (${bytes(s.download_bytes)}), ${s.same} in sync, ${s.kept_cold} kept in storage only, ${s.skipped} skipped`]);
+    if (s.upload != null) rows.push(["Plan", `${s.upload} to upload (${bytes(s.upload_bytes)}), ${s.download} to download (${bytes(s.download_bytes)}), ${s.moved ? `${s.moved} moved, ` : ""}${s.same} in sync, ${s.kept_cold} kept in storage only, ${s.skipped} skipped`]);
     if (s.uploaded != null) rows.push(["Done", `${s.uploaded} uploaded, ${s.downloaded} downloaded${s.scan_started ? ", Stash scan started" : ""}`]);
+    if (s.action_files != null) rows.push(["Done", selectionResult(s)]);
+    if (s.counts) rows.push(["Compared", `${Object.values(s.counts).reduce((n, c) => n + c.files, 0)} files`]);
+    if (s.missing_objects) rows.push(["Objects gone", `${s.missing_objects} files in the list have no stored data`]);
     if (s.orphans != null) rows.push(["Unreferenced objects", String(s.orphans)]);
     if (s.storage_free_bytes != null) rows.push(["Free in storage", bytes(s.storage_free_bytes)]);
     if (s.damaged) rows.push(["Damaged", s.damaged.length ? s.damaged.join(", ") : "none"]);
     box.append(el("table", { className: "mcs-table" }, rows.map(([k, v]) => el("tr", null, el("th", null, k), el("td", null, v)))));
+    if (s.drive_warning) box.append(el("p", { className: "mcs-warn" }, "Many files stored from here are missing. If that's unexpected, check that every drive is mounted. Compare shows which."));
+    if (s.linked_folders) box.append(el("p", { className: "mcs-warn" }, `Linked folders (symlinks) aren't followed, so their files aren't stored: ${s.linked_folders.join(", ")}`));
+    if (s.unreadable_folders) box.append(el("p", { className: "mcs-warn" }, `Folders that can't be read were left alone: ${s.unreadable_folders.join(", ")}`));
     const add = (...lists) => box.append(...lists.filter(Boolean));
+    add(list(s.mode === "preview" ? "Moved here (old -> new)" : "Followed moves (old -> new)", s.moves));
     if (s.mode === "preview" && s.pending) {
       add(list("Would upload", s.pending.upload), list("Would download", s.pending.download));
     }
     add(list("Downloaded", s.downloaded_paths), list("Skipped", s.skipped_detail), list("Errors", s.errors));
+  }
+
+  // ── The folder browser ─────────────────────────────────────────────────────
+  // Lists folders on the machine Stash runs on (the plugin's `folders` operation), on top of the window.
+  // onPick(path) gets the chosen folder.
+
+  function browseFolders(start, library, onPick) {
+    let current = null, asked = 0;
+    const under = modal;
+    const back = document.activeElement;
+    const path = el("input", { "aria-label": "Folder path", autocomplete: "off", spellcheck: "false", placeholder: "/data/archive" });
+    const note = el("p", { className: "mcs-pick-note", role: "status" });
+    const rows = el("div", { className: "mcs-pick-list", tabindex: "-1" });
+    const useBtn = el("button", { className: "mcs-btn mcs-btn-primary", onclick: use }, "Use this folder");
+    const row = (label, to, icon) => el("button", { className: "mcs-pick-row", title: to, onclick: () => go(to) },
+      el("span", { "aria-hidden": "true" }, icon), el("span", null, label));
+
+    // true when `to` itself was opened, not a folder above it
+    async function go(to) {
+      const mine = ++asked;
+      rows.setAttribute("aria-busy", "true");
+      try {
+        const d = await operation("folders", { path: to });
+        if (mine !== asked) return false;
+        current = d.path;
+        path.value = d.path;
+        note.textContent = d.note || "";
+        rows.replaceChildren(
+          ...(d.parent ? [row("Up one folder", d.parent, "↑")] : []),
+          ...d.folders.map(f => row(f.name, f.path, "📁")),
+          ...(d.folders.length ? [] : [el("p", { className: "mcs-muted" }, "No folders in here.")]),
+          ...(d.more ? [el("p", { className: "mcs-muted" }, `${d.more} more not shown: type the path instead.`)] : []));
+        rows.scrollTop = 0;
+        return !d.note;
+      } catch (e) {
+        if (mine === asked) note.textContent = `Couldn't list the folders: ${e.message}`;
+        return false;
+      } finally {
+        if (mine === asked) rows.removeAttribute("aria-busy");
+      }
+    }
+
+    // a path typed here but not opened yet is opened first, so only a real folder is picked
+    async function use() {
+      if ((path.value.trim() !== current || rows.hasAttribute("aria-busy")) && !await go(path.value.trim())) return;
+      if (!overlay.isConnected) return;
+      close();
+      onPick(current);
+    }
+
+    function close() {
+      asked++;
+      document.removeEventListener("keydown", keys, true);
+      overlay.remove();
+      if (under) under.inert = false;
+      if (back && back.isConnected) back.focus();
+    }
+
+    function keys(e) {
+      if (e.key !== "Escape") return;
+      e.stopImmediatePropagation();      // closes this, not the window below
+      close();
+    }
+
+    path.addEventListener("keydown", e => {
+      if (e.key === "Enter") go(path.value.trim());
+    });
+    const overlay = el("div", { className: "mcs-overlay", onclick: e => { if (e.target === overlay) close(); } },
+      el("div", { className: "mcs-modal mcs-pick", role: "dialog", "aria-modal": "true", "aria-label": "Choose the folder to store" },
+        el("div", { className: "mcs-header" },
+          el("h3", null, "Choose the folder to store"),
+          el("button", { className: "mcs-close", "aria-label": "Close", onclick: close }, "×")),
+        library.length ? el("div", { className: "mcs-pick-library" }, el("span", { className: "mcs-muted" }, "Library folders:"),
+          library.map(p => el("button", { className: "mcs-btn", onclick: () => go(p) }, p))) : null,
+        el("div", { className: "mcs-pick-path" }, path,
+          el("button", { className: "mcs-btn", onclick: () => go(path.value.trim()) }, "Open")),
+        note, rows,
+        el("div", { className: "mcs-actions mcs-pick-end" }, useBtn, el("button", { className: "mcs-btn", onclick: close }, "Cancel"))));
+    document.addEventListener("keydown", keys, true);
+    document.body.append(overlay);
+    if (under) under.inert = true;
+    rows.focus();        // not the path field: a phone would open its keyboard over the list
+    go(start || library[0] || "");
   }
 
   // ── The form ───────────────────────────────────────────────────────────────
@@ -137,6 +238,12 @@
     const input = (attrs) => el("input", { autocomplete: "off", spellcheck: "false", ...attrs });
     const field = (label, control, chip) => el("label", { className: "mcs-field" },
       el("span", null, label, chip ? " " : null, chip), control);
+    // a field with a button next to it: not one <label>, or a click on its text would press the button
+    const fieldWith = (label, control, button) => {
+      control.id = "mcs-f-" + label.toLowerCase().replace(/\W+/g, "-");
+      return el("div", { className: "mcs-field" }, el("label", { for: control.id }, label),
+        el("div", { className: "mcs-with-btn" }, control, button));
+    };
     const check = (label, control) => el("label", { className: "mcs-check" }, control, " ", label);
     const box = () => el("input", { type: "checkbox" });
 
@@ -157,6 +264,17 @@
     const pwChip = el("span", { className: "mcs-chip" });
     const keyChip = el("span", { className: "mcs-chip" });
     const folders = el("datalist", { id: "mcs-folders" });
+    const browseBtn = el("button", { className: "mcs-btn", title: "Choose from the folders Stash sees", onclick: async () => {
+      browseBtn.disabled = true;
+      const library = await libraryFolders();
+      browseBtn.disabled = false;
+      if (!root.isConnected) return;
+      browseFolders(f.local_dir.value.trim(), library, path => {
+        if (path === f.local_dir.value) return;
+        f.local_dir.value = path;
+        f.local_dir.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    } }, "Browse…");
     const result = el("div", { className: "mcs-result", "aria-live": "polite" });
     const recovery = el("div", { className: "mcs-recovery", role: "alert", hidden: "" });
     const saveBtn = el("button", { className: "mcs-btn mcs-btn-primary", onclick: () => submit(false) }, "Save");
@@ -185,7 +303,7 @@
 
     const root = el("div", { className: "mcs-setup" },
       el("div", { className: "mcs-form" },
-        field("Network path", f.nas_path), field("Folder to store", f.local_dir),
+        field("Network path", f.nas_path), fieldWith("Folder to store", f.local_dir, browseBtn),
         field("User", f.nas_user), field("Password", password, pwChip)),
       folders,
       el("div", { className: "mcs-actions" }, saveBtn, testBtn),
@@ -314,6 +432,311 @@
     return { root, load, keep: () => !recovery.hidden || dirty };
   }
 
+  // ── The Compare view ───────────────────────────────────────────────────────
+  // One page at a time of the last comparison (a private file on the server). Nothing here deletes by itself: a
+  // selection goes to compare_prepare, which answers what to confirm, and then runs as a task that checks every file again.
+
+  const STATES = [
+    ["deleted", "Deleted here", "Was in sync on this machine, gone now. Still in the storage."],
+    ["moved", "Moved here", "Moved or renamed here. The next sync moves it in the storage too, without uploading it again."],
+    ["new_here", "New here", "Not in the storage yet."],
+    ["changed_here", "Changed here", "Newer here than in the storage."],
+    ["newer_there", "Newer in storage", "A sync downloads it."],
+    ["conflict", "Conflict", "Both sides differ and it isn't clear which one is right. Left alone."],
+    ["kept", "Storage only (kept)", "You chose to keep these in the storage only."],
+    ["storage_new", "Storage only, never here", "Stored by another machine. A sync downloads it."],
+    ["unknown", "Storage only, history unknown", "There's no record of whether it was ever on this machine. A sync downloads it."],
+    ["moved_there", "Moved in storage", "Another machine moved it in the storage."],
+    ["blocked", "Can't check", "Behind a linked folder or in one that can't be read. Left alone."],
+    ["in_sync", "In sync", "The same on both sides."],
+  ];
+  const STATE_LABEL = Object.fromEntries(STATES.map(([k, label]) => [k, label]));
+  const DIFFERENCES = STATES.map(([k]) => k).filter(k => k !== "in_sync");
+  const PAGE = 100;
+
+  const count = (n, what) => `${n.toLocaleString()} ${what}${n === 1 ? "" : "s"}`;
+  const date = t => t ? new Date(t * 1000).toLocaleDateString(undefined, { dateStyle: "medium" }) : "";
+
+  function selectionResult(s) {
+    const what = { delete: "deleted from the storage", keep: "kept in the storage only", restore: "restored" }[s.mode];
+    return `${count(s.action_files, "file")} ${what}${s.not_done ? `, ${s.not_done} skipped` : ""}` +
+      `${s.errors && s.errors.length ? `, ${s.errors.length} failed` : ""}${s.scan_started ? ", Stash scan started" : ""}` +
+      `${s.left_objects ? `. ${s.left_objects} objects couldn't be deleted: run Clean up storage` : ""}`;
+  }
+
+  function driveWarning(warnings) {
+    if (!warnings.length) return null;
+    const lines = warnings.map(w =>
+      w.kind === "folder" ? `Everything stored from the folder "${w.folder}" is missing (${count(w.files, "file")}).` :
+      w.kind === "all" ? `All ${count(w.files, "stored file")} are missing here.` :
+      `${w.files.toLocaleString()} of ${w.of.toLocaleString()} stored files are missing here.`);
+    return el("div", { className: "mcs-alert", role: "alert" },
+      el("b", null, "Is a drive not mounted?"),
+      el("ul", null, lines.map(l => el("li", null, l))),
+      "An unmounted drive looks just like deleted files. Check that before you delete anything from the storage.");
+  }
+
+  function openCompare() {
+    const under = modal, back = document.activeElement;
+    let states = null, search = "", sort = "path", desc = false, page = 0;   // states null: all differences
+    let data = null, asked = 0, timer = null, busy = false, closed = false;
+    // all: everything the filter matches except `ids`; otherwise just `ids`
+    let all = false, ids = new Set();
+
+    const head = el("p", { className: "mcs-muted mcs-cmp-head", role: "status" });
+    const warn = el("div");
+    const chips = el("div", { className: "mcs-cmp-chips", role: "group", "aria-label": "Filter by state" });
+    const searchBox = el("input", { type: "search", "aria-label": "Search paths", placeholder: "Search paths", autocomplete: "off", spellcheck: "false" });
+    const sortBox = el("select", { "aria-label": "Sort" }, [
+      ["path", "Path"], ["size-desc", "Largest first"], ["size", "Smallest first"], ["date-desc", "Newest first"], ["date", "Oldest first"],
+    ].map(([v, l]) => el("option", { value: v }, l)));
+    const selected = el("span", { className: "mcs-cmp-selected", "aria-live": "polite" });
+    const allBtn = el("button", { className: "mcs-btn", onclick: selectAll }, "Select all");
+    const act = (action, label, title, cls) => el("button", { className: `mcs-btn ${cls || ""}`, title, onclick: () => prepare(action) }, label);
+    const actions = [
+      act("keep", "Keep in storage only", "Marks files as reviewed: they leave Deleted here and stay in the storage"),
+      act("restore", "Restore selected", "Downloads just these files, then scans"),
+      act("delete", "Delete from storage…", "Only files that aren't here any more", "mcs-btn-danger"),
+    ];
+    const ask = el("div", { className: "mcs-cmp-ask", role: "alertdialog", "aria-label": "Confirm", hidden: "" });
+    const note = el("p", { className: "mcs-result", "aria-live": "polite" });
+    const rows = el("div", { className: "mcs-cmp-rows" });
+    const prev = el("button", { className: "mcs-btn", onclick: () => turn(-1) }, "‹ Previous");
+    const next = el("button", { className: "mcs-btn", onclick: () => turn(1) }, "Next ›");
+    const where = el("span", { className: "mcs-muted" });
+    const refreshBtn = el("button", { className: "mcs-btn mcs-btn-primary", onclick: compare }, "Compare now");
+
+    const filter = () => ({ states: states ? [states] : DIFFERENCES, search });
+    const picked = () => !data ? 0 : all ? data.total - ids.size : ids.size;
+    const has = id => all !== ids.has(id);
+
+    function clear() {
+      all = false;
+      ids = new Set();
+      ask.hidden = true;
+      ask.replaceChildren();
+    }
+
+    function say(text, kind) {
+      note.className = `mcs-result${kind ? ` mcs-${kind}` : ""}`;
+      note.textContent = text;
+    }
+
+    async function load() {
+      const mine = ++asked;
+      try {
+        const d = await operation("compare_rows", { ...filter(), sort, desc, page, page_size: PAGE });
+        if (mine !== asked || closed) return;
+        if (!data || data.report !== d.report) clear();       // row numbers belong to one comparison
+        data = d.report ? d : null;
+        if (data) page = d.page;
+        draw();
+      } catch (e) {
+        if (mine === asked) say(`Couldn't read the comparison: ${e.message}`, "error");
+      }
+    }
+
+    function draw() {
+      head.textContent = data ? `Compared ${new Date(data.at * 1000).toLocaleString()} · ${data.local_dir}` :
+        "No comparison yet. Comparing changes nothing, here or in the storage.";
+      warn.replaceChildren(...(data ? [
+        driveWarning(data.warnings),
+        data.linked.length ? el("p", { className: "mcs-warn" }, `Linked folders (symlinks) aren't followed, so their files aren't stored: ${data.linked.join(", ")}`) : null,
+        data.unreadable.length ? el("p", { className: "mcs-warn" }, `These folders can't be read: ${data.unreadable.join(", ")}`) : null,
+        data.history_known ? null : el("p", { className: "mcs-warn" }, "There's no record of earlier syncs in this folder, so nothing can be called deleted here. A sync downloads every file that's only in the storage."),
+      ].filter(Boolean) : []));
+      const counts = data ? data.counts : {};
+      const sum = keys => keys.reduce((n, k) => n + (counts[k] ? counts[k].files : 0), 0);
+      const chip = (key, label, n, title) => el("button", {
+        className: "mcs-cmp-chip", "aria-pressed": String(states === key), title, "data-state": key || "differences",
+        onclick: () => { states = key; page = 0; clear(); say(""); load(); },
+      }, label, " ", el("b", null, n.toLocaleString()));
+      chips.replaceChildren(...(data ? [chip(null, "All differences", sum(DIFFERENCES), "Everything that isn't in sync"),
+        ...STATES.filter(([k]) => counts[k] || states === k || k === "deleted").map(([k, label, title]) =>
+          chip(k, label, sum([k]), `${title}${counts[k] ? ` ${bytes(counts[k].bytes)}.` : ""}`))] : []));
+      rows.replaceChildren(...(data ? data.rows.map(row) : []));
+      if (data && !data.rows.length) rows.append(el("p", { className: "mcs-muted" }, search ? "Nothing matches." : "Nothing here."));
+      const pages = data ? Math.max(1, Math.ceil(data.total / data.page_size)) : 1;
+      where.textContent = data ? `Page ${page + 1} of ${pages} · ${count(data.total, "file")}, ${bytes(data.total_bytes)}` : "";
+      prev.disabled = !data || page === 0;
+      next.disabled = !data || page + 1 >= pages;
+      bar();
+    }
+
+    function row(r) {
+      const box = el("input", { type: "checkbox", "aria-label": `Select ${r.path}` });
+      box.checked = has(r.id);
+      box.addEventListener("change", () => {
+        if (has(r.id) !== box.checked) ids.has(r.id) ? ids.delete(r.id) : ids.add(r.id);
+        ask.hidden = true;
+        bar();
+      });
+      const more = [bytes(r.size) + (r.stored_size != null ? ` (${bytes(r.stored_size)} in the storage)` : ""), date(r.mtime),
+        r.since && r.state === "deleted" ? `missing since ${date(r.since)}` : "", r.why || ""].filter(Boolean).join(" · ");
+      return el("label", { className: "mcs-cmp-row" }, box,
+        el("span", { className: "mcs-cmp-path" }, r.from ? [el("span", { className: "mcs-muted" }, r.from), " → "] : null, r.path,
+          el("span", { className: "mcs-cmp-more" }, more)),
+        el("span", { className: `mcs-chip mcs-cmp-${r.state}` }, STATE_LABEL[r.state] || r.state));
+    }
+
+    function bar() {
+      const n = picked();
+      selected.textContent = n ? `${count(n, "file")} selected` : "Nothing selected";
+      allBtn.textContent = n ? "Select none" : data && data.total ? `Select all ${data.total.toLocaleString()}` : "Select all";
+      allBtn.disabled = busy || !data || !data.total;
+      actions.forEach(b => { b.disabled = busy || !n; });
+      refreshBtn.disabled = busy;
+    }
+
+    function selectAll() {
+      const none = picked() > 0;
+      clear();
+      all = !none;
+      draw();
+    }
+
+    function turn(by) {
+      page += by;
+      load().then(() => { rows.scrollTop = 0; });
+    }
+
+    // Start something and wait until its status file says it's done: another task of ours may run before it.
+    async function run(modes, start, waiting) {
+      busy = true;
+      bar();
+      say(waiting);
+      const key = st => st ? `${st.started_at}-${st.run}` : "";
+      const before = key(await fetchStatus());
+      try {
+        await start();
+      } catch (e) {
+        busy = false;
+        bar();
+        say(`Couldn't start: ${e.message}`, "error");
+        return;
+      }
+      clearInterval(timer);
+      timer = setInterval(async () => {
+        const st = await fetchStatus();
+        if (closed || !busy || !st || key(st) === before || !modes.includes(st.mode)) return;
+        if (st.state === "running") return say(`${waiting} ${st.total ? `${st.done}/${st.total} ` : ""}${st.message || ""}`);
+        clearInterval(timer);
+        busy = false;
+        const s = st.summary;
+        if (st.error) say(`✗ ${st.error}`, "error");
+        else if (s && s.action_files != null) {
+          say(`✓ ${selectionResult(s)}.`, st.state === "done" ? "ok" : "error");
+          const details = [list("Skipped", s.skipped_detail), list("Errors", s.errors)].filter(Boolean);
+          note.append(...details);
+        } else say("");
+        clear();
+        load();
+      }, 1000);
+    }
+
+    function compare() {
+      run(["compare"], () => runTask("Compare with storage"), "Comparing…");
+    }
+
+    async function prepare(action) {
+      let d;
+      try {
+        d = await operation("compare_prepare", { report: data.report, action,
+          ...(all ? { all: true, except: [...ids], ...filter() } : { ids: [...ids] }) });
+      } catch (e) {
+        return say(`✗ ${e.message}`, "error");
+      }
+      const not = { keep: "kept in the storage only: they're here, or kept already", restore: "restored: they're here already",
+        delete: "deleted from the storage: only files that aren't here any more can be" }[action];
+      const ignored = d.ignored ? `${count(d.ignored, "selected file")} can't be ${not}.` : "";
+      if (!d.files) return say(ignored, "error");
+      const go = args => {
+        ask.hidden = true;
+        const what = { keep: "Keeping files in storage only", restore: "Restoring files", delete: "Deleting files from storage" }[action];
+        run([action, "apply_selection"], () => runSelection(`Cold Storage: ${what.toLowerCase()}`, { token: d.token, ...args }), `${what}…`);
+      };
+      if (action === "keep" && !ignored) return go({});
+      confirm(action, d, ignored, go);
+    }
+
+    function confirm(action, d, ignored, go) {
+      say("");
+      const amount = `${count(d.files, "file")} (${bytes(d.bytes)})`;
+      const title = { keep: `Keep ${amount} in the storage only?`, restore: `Restore ${amount} to ${data.local_dir}?`,
+        delete: `Delete ${amount} from the storage?` }[action];
+      const checks = [];
+      const check = text => {
+        const box = el("input", { type: "checkbox" });
+        box.addEventListener("change", () => { yes.disabled = checks.some(c => !c.checked); });
+        checks.push(box);
+        return el("label", { className: "mcs-check" }, box, " ", text);
+      };
+      const yes = el("button", { className: `mcs-btn ${action === "delete" ? "mcs-btn-danger" : "mcs-btn-primary"}`,
+        onclick: () => { yes.disabled = true; go(action === "delete" ? { confirmed: true, drive_ok: d.warnings.length > 0 } : {}); } },
+        { keep: "Keep", restore: "Restore", delete: `Delete ${count(d.files, "file")} for good` }[action]);
+      ask.replaceChildren(...[
+        el("b", null, title),
+        ignored ? el("p", null, ignored) : null,
+        action === "delete" ? el("p", null, "These files aren't in the local folder. The storage may hold the ONLY copy, and deleting it can't be undone.") : null,
+        action === "delete" && d.unknown ? el("p", null, `${d.unknown.toLocaleString()} of them ${d.unknown === 1 ? "was" : "were"} never seen on this machine, or there's no record of it.`) : null,
+        action === "delete" ? driveWarning(d.warnings) : null,
+        action === "delete" ? check("Delete the only copy of these files") : null,
+        action === "delete" && d.warnings.length ? check("Every drive is mounted: the missing files are really gone") : null,
+        el("div", { className: "mcs-row" }, yes, el("button", { className: "mcs-btn", onclick: () => { ask.hidden = true; } }, "Cancel")),
+      ].filter(Boolean));
+      yes.disabled = checks.length > 0;
+      ask.hidden = false;
+      ask.scrollIntoView({ block: "nearest" });
+      (checks[0] || yes).focus();
+    }
+
+    let typing = null;
+    searchBox.addEventListener("input", () => {
+      clearTimeout(typing);
+      typing = setTimeout(() => { search = searchBox.value.trim(); page = 0; clear(); load(); }, 300);
+    });
+    sortBox.addEventListener("change", () => {
+      [sort, desc] = [sortBox.value.split("-")[0], sortBox.value.endsWith("-desc")];
+      page = 0;
+      load();
+    });
+
+    function close() {
+      closed = true;
+      clearInterval(timer);
+      clearTimeout(typing);
+      document.removeEventListener("keydown", keys, true);
+      overlay.remove();
+      if (under) under.inert = false;
+      if (back && back.isConnected) back.focus();
+    }
+
+    function keys(e) {
+      if (e.key !== "Escape") return;
+      e.stopImmediatePropagation();      // closes this, not the window below
+      if (ask.hidden) close();
+      else ask.hidden = true;
+    }
+
+    const overlay = el("div", { className: "mcs-overlay", onclick: e => { if (e.target === overlay && ask.hidden) close(); } },
+      el("div", { className: "mcs-modal mcs-cmp", role: "dialog", "aria-modal": "true", "aria-label": "Compare with storage" },
+        el("div", { className: "mcs-header" },
+          el("h3", null, "Compare with storage"),
+          el("button", { className: "mcs-close", "aria-label": "Close", onclick: close }, "×")),
+        el("div", { className: "mcs-cmp-top" }, refreshBtn, head),
+        warn, chips,
+        el("div", { className: "mcs-cmp-tools" }, searchBox, sortBox),
+        el("div", { className: "mcs-actions mcs-cmp-bar" }, allBtn, selected, actions),
+        ask, note, rows,
+        el("div", { className: "mcs-actions mcs-cmp-pages" }, prev, next, where)));
+    document.addEventListener("keydown", keys, true);
+    document.body.append(overlay);
+    if (under) under.inert = true;
+    draw();
+    refreshBtn.focus();
+    load().then(() => { if (!closed && !data && !note.textContent) compare(); });
+  }
+
   let modal = null;
   let pollTimer = null;
 
@@ -328,7 +751,11 @@
     if (modal) return;
     let ready = false, running = false;
     const form = buildForm(ok => { ready = ok; enable(); });
-    const enable = () => buttons.forEach(b => { b.disabled = running || !ready; });
+    const enable = () => {
+      buttons.forEach(b => { b.disabled = running || !ready; });
+      compareBtn.disabled = !ready;
+    };
+    const compareBtn = el("button", { className: "mcs-btn", title: "What differs between the folder and the storage, file by file", onclick: openCompare }, "Compare");
     const statusBox = el("div", { className: "mcs-status" }, "Loading…");
     const note = el("p", { className: "mcs-muted" });
     const buttons = ACTIONS.map(a => el("button", {
@@ -359,7 +786,7 @@
           el("h3", null, "Cold Storage"),
           el("button", { className: "mcs-close", "aria-label": "Close", onclick: closeModal }, "×")),
         form.root,
-        el("div", { className: "mcs-actions mcs-tasks" }, pick(false),
+        el("div", { className: "mcs-actions mcs-tasks" }, pick(false), compareBtn,
           el("details", { className: "mcs-more" }, el("summary", null, "More"), el("div", { className: "mcs-row" }, pick(true)))),
         note, statusBox));
     const opened = modal;

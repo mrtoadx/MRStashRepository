@@ -5,12 +5,15 @@ assets/coldstorage_status.json for the UI. That file holds counts, local paths a
 key, never object ids (they'd tie the opaque names in the storage to the original ones).
 
 The Cold Storage window's form talks to the modes in OPERATIONS through runPluginOperation, which answers at once:
-settings, save, test and restore_key. The NAS password arrives there and goes straight into a 0600 file in
+settings, save, test, restore_key, folders (the folder browser), and for the Compare view compare_rows (one page of the
+last comparison) and compare_prepare (a selection made in it, for the apply_selection task). The comparison itself, the
+hashes it needed and the selections are 0600 files next to the password: full path lists never go into assets/. The NAS password arrives there and goes straight into a 0600 file in
 <Stash's config folder>/mrstash-coldstorage/, next to the key the plugin makes for a NAS. It never goes into Stash's
 settings (every Stash session can read those), and no answer, status or log line holds it.
 """
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -21,6 +24,7 @@ PLUGIN_ID = "MRStashColdStorage"
 PLUGIN_DIR = os.path.dirname(os.path.abspath(sys.argv[0] if __name__ == "__main__" else __file__))
 sys.path.insert(0, PLUGIN_DIR)
 import coldcrypt  # noqa: E402
+import colddelta  # noqa: E402
 import coldstorage  # noqa: E402
 import smbnas  # noqa: E402
 
@@ -43,7 +47,9 @@ MODES = {
     "check": "check", "Check storage": "check",
     "verify": "verify", "Verify stored files": "verify",
     "cleanup": "cleanup", "Clean up storage": "cleanup",
+    "compare": "compare", "Compare with storage": "compare",
 }
+APPLY = "apply_selection"       # the task behind the Compare view's buttons: args token, confirmed, drive_ok
 
 
 # Stash only shows stderr in its log (stdout is the plugin's result), and reads
@@ -108,12 +114,7 @@ def private_path(name):
 def write_private(name, data):
     path = private_path(name)
     os.makedirs(PRIVATE_DIR, mode=0o700, exist_ok=True)
-    tmp = f"{path}.{secrets.token_hex(4)}.tmp"
-    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    colddelta.write_private_file(path, data)
 
 
 def read_private(name):
@@ -130,6 +131,111 @@ def with_secrets(cfg):
         return cfg
     return dict(cfg, nas_password=read_private(PASSWORD_FILE).decode("utf-8"),
                 key_file=cfg["key_file"] or private_path(KEY_FILE))
+
+
+# ── The Compare view (runPluginOperation) ──────────────────────────────────────
+
+REPORT_FILE, HASH_FILE, SELECTION = "compare.json", "hashes.json", "selection-{}.json"
+TOKEN = re.compile(r"[0-9a-f]{32}")
+MAX_PAGE, SELECTION_S = 200, 24 * 3600
+ROW_FIELDS = ("path", "from", "state", "size", "stored_size", "mtime", "since", "kept", "why")
+
+
+def with_report(cfg):
+    """cfg for the engine: where the comparison and the hashes of moved files are kept."""
+    if not PRIVATE_DIR:
+        return cfg
+    os.makedirs(PRIVATE_DIR, mode=0o700, exist_ok=True)
+    return dict(cfg, report_file=private_path(REPORT_FILE), hash_cache=private_path(HASH_FILE))
+
+
+def load_report(cfg):
+    """The last comparison, or None when there is none for this folder."""
+    report = colddelta.Report.load(private_path(REPORT_FILE))
+    if report and report.data.get("local_dir") == os.path.realpath(cfg["local_dir"] or os.sep):
+        return report
+    return None
+
+
+def query(args):
+    """The filter in args -> keyword arguments for Report.select."""
+    err = coldstorage.ColdStorageError
+    states, search = args.get("states"), args.get("search") or ""
+    if states is not None and (not isinstance(states, list) or any(s not in colddelta.STATES for s in states)):
+        raise err("unknown state")
+    if not isinstance(search, str) or len(search) > 1000:
+        raise err("that search isn't valid")
+    return {"states": states, "search": search}
+
+
+def whole(value, default=0):
+    return value if isinstance(value, int) and not isinstance(value, bool) else \
+        int(value) if isinstance(value, float) and value.is_integer() else default
+
+
+def compare_rows(args, cfg):
+    """One page of the comparison."""
+    report = load_report(cfg)
+    if not report:
+        return {"report": None}
+    ids = report.select(**query(args), sort=args.get("sort") or "path", desc=args.get("desc") is True)
+    size = min(max(whole(args.get("page_size"), 100), 1), MAX_PAGE)
+    page = min(max(whole(args.get("page")), 0), max(0, (len(ids) - 1) // size))
+    rows = [dict({k: report.rows[i][k] for k in ROW_FIELDS if k in report.rows[i]}, id=i)
+            for i in ids[page * size:(page + 1) * size]]
+    return {"report": report.data["id"], "at": report.data["at"], "local_dir": report.data["local_dir"],
+            "storage": report.data["storage"], "warnings": report.data["warnings"][:50],
+            "linked": report.data["linked"][:50], "unreadable": report.data["unreadable"][:50],
+            "history_known": report.data["history_known"], "counts": report.counts(), "total": len(ids),
+            "total_bytes": sum(report.rows[i]["size"] for i in ids), "page": page, "page_size": size, "rows": rows}
+
+
+def compare_prepare(args, cfg):
+    """Store a selection for the apply_selection task. Selected are the rows in ids, or with all: true everything the
+    filter matches but the rows in except. Answers what the window asks the user to confirm."""
+    err, report = coldstorage.ColdStorageError, load_report(cfg)
+    if not report or report.data["id"] != args.get("report"):
+        raise err("the comparison was refreshed in the meantime; select the files again")
+
+    def rows(name):
+        given = args.get(name) or []
+        ids = {whole(i, -1) for i in given} if isinstance(given, list) else {-1}
+        if any(not 0 <= i < len(report.rows) for i in ids):
+            raise err("that selection isn't valid")
+        return ids
+
+    ids = set(report.select(**query(args))) - rows("except") if args.get("all") is True else rows("ids")
+    chosen = report.selection(args.get("action"), ids)
+    out = {k: chosen[k] for k in ("action", "files", "bytes", "ignored", "unknown", "warnings")}
+    if chosen["files"]:
+        drop_selections(SELECTION_S)
+        out["token"] = secrets.token_hex(16)
+        write_private(SELECTION.format(out["token"]), json.dumps(chosen).encode())
+    return out
+
+
+def take_selection(token):
+    """A prepared selection, once: its file is deleted."""
+    if not isinstance(token, str) or not TOKEN.fullmatch(token):
+        raise coldstorage.ColdStorageError("nothing was selected: use the Compare view in the Cold Storage window")
+    path = private_path(SELECTION.format(token))
+    chosen = colddelta.read_json(path)
+    if not chosen:
+        raise coldstorage.ColdStorageError("that selection was used already or is too old; select the files again")
+    os.unlink(path)
+    return chosen
+
+
+def drop_selections(older_than):
+    """Delete selections that were prepared and never run."""
+    for name in os.listdir(PRIVATE_DIR):
+        if name.startswith("selection-") and TOKEN.fullmatch(name[len("selection-"):-len(".json")]):
+            path = private_path(name)
+            try:
+                if time.time() - os.path.getmtime(path) > older_than:
+                    os.unlink(path)
+            except FileNotFoundError:
+                pass
 
 
 # ── The form (runPluginOperation) ──────────────────────────────────────────────
@@ -221,7 +327,62 @@ def save_to_stash(url, apikey):
     return store
 
 
-OPERATIONS = ("settings", "save", "test", "restore_key")
+# ── The folder browser ─────────────────────────────────────────────────────────
+# Listed here and not with Stash's `directory` query: that one answers a path that isn't a folder as if it were an
+# empty one (or with the folders that start like it), so the window couldn't tell what can be picked.
+
+MAX_FOLDERS = 2000
+
+
+def usable_name(name):
+    """Can this folder name go through the form? Control characters and names that aren't UTF-8 can't."""
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return not any(ord(c) < 32 for c in name)
+
+
+def list_folders(path):
+    """The folders in `path`, as this machine (the one the tasks run on) sees them. When it can't be listed: those of
+    the nearest folder above it that can, and a `note` saying why."""
+    path, root = str(path or "").strip(), os.path.abspath(os.sep)
+    note = None
+    if len(path) > 1000 or not usable_name(path):
+        path, note = root, "That path isn't valid."
+    elif path and not os.path.isabs(path):
+        path, note = root, "Enter a full path, as Stash sees it."
+    path = os.path.normpath(path or root)
+    while True:
+        try:
+            with os.scandir(path) as entries:
+                names = [e.name for e in entries if usable_name(e.name) and is_folder(e)]
+            break
+        except OSError as e:
+            if not note:
+                note = (f"Stash isn't allowed to open {path}" if isinstance(e, PermissionError) else
+                        f"{path} isn't a folder" if isinstance(e, NotADirectoryError) else
+                        f"Stash can't see a folder {path}" if isinstance(e, FileNotFoundError) else
+                        f"Can't open {path}: {e.strerror or e}")
+            above = os.path.dirname(path)
+            if above == path:
+                raise
+            path = above
+    names.sort(key=lambda n: (n.startswith("."), n.casefold(), n))
+    above = os.path.dirname(path)
+    return {"path": path, "parent": None if above == path else above, "note": note,
+            "folders": [{"name": n, "path": os.path.join(path, n)} for n in names[:MAX_FOLDERS]],
+            "more": max(0, len(names) - MAX_FOLDERS)}
+
+
+def is_folder(entry):
+    try:
+        return entry.is_dir()        # follows links, as the sync does for the folder it's given
+    except OSError:
+        return False
+
+
+OPERATIONS = ("settings", "save", "test", "restore_key", "folders", "compare_rows", "compare_prepare")
 
 
 def operate(mode, args, raw, store):
@@ -230,6 +391,10 @@ def operate(mode, args, raw, store):
         return save_settings(args, raw, store)
     if mode == "restore_key":
         return restore_key(args, cfg)
+    if mode == "compare_rows":
+        return compare_rows(args, cfg)
+    if mode == "compare_prepare":
+        return compare_prepare(args, cfg)
     if mode == "test":
         if not cfg["nas_path"]:
             raise coldstorage.ColdStorageError("enter the NAS network path first")
@@ -243,6 +408,7 @@ class Status:
     def __init__(self, mode):
         self.path = os.path.join(ASSETS_DIR, STATUS_FILE)
         self.data = {"state": "running", "mode": mode, "started_at": int(time.time()), "pid": os.getpid(),
+                     "run": secrets.token_hex(4),
                      "done": 0, "total": 0, "message": "starting"}
         self.last = 0
         self.write(force=True)
@@ -270,11 +436,17 @@ class Status:
         self.write(force=True)
 
 
-def run_task(mode, cfg, url=None, apikey=None):
-    status = Status(mode)
+def run_task(mode, cfg, url=None, apikey=None, args=None):
+    status, args, extra = Status(mode), args or {}, {}
     try:
-        summary = coldstorage.run(with_secrets(cfg), mode, log=log, progress=status.progress,
-                                  forbidden_dirs=[PLUGIN_DIR])
+        if mode == APPLY:
+            chosen = take_selection(args.get("token"))
+            mode = status.data["mode"] = chosen["action"]
+            extra = {"selection": chosen, "confirmed": args.get("confirmed") is True, "drive_ok": args.get("drive_ok") is True}
+        elif mode == "compare" and not PRIVATE_DIR:
+            private_path(REPORT_FILE)       # says what's wrong
+        summary = coldstorage.run(with_report(with_secrets(cfg)), mode, log=log, progress=status.progress,
+                                  forbidden_dirs=[PLUGIN_DIR], **extra)
     except (coldstorage.ColdStorageError, smbnas.NasError) as e:
         log(str(e), "e")
         status.finish("error", error=str(e))
@@ -299,11 +471,17 @@ def run_task(mode, cfg, url=None, apikey=None):
 
 def describe(s):
     mode = s["mode"]
+    if mode == "compare":
+        return "Compared: " + (", ".join(f"{c['files']} {state}" for state, c in sorted(s["counts"].items())) or "no files")
+    if mode in colddelta.ALLOWED:
+        return (f"{mode}: {s['action_files']} of {s['selected']} selected files done, {s['not_done']} skipped, "
+                f"{len(s['errors'])} errors. Storage holds {s['stored_files']} files")
+    moved = f"{s['moved']} moved, " if s.get("moved") else ""
     if mode == "preview":
-        return (f"Preview: {s['upload']} to upload, {s['download']} to download, {s['same']} in sync, "
+        return (f"Preview: {s['upload']} to upload, {s['download']} to download, {moved}{s['same']} in sync, "
                 f"{s['kept_cold']} kept in storage only, {s['skipped']} skipped")
     if mode in ("sync", "upload", "download"):
-        return (f"{mode}: uploaded {s['uploaded']}, downloaded {s['downloaded']}, {s['same']} already in sync, "
+        return (f"{mode}: uploaded {s['uploaded']}, downloaded {s['downloaded']}, {moved}{s['same']} already in sync, "
                 f"{s['kept_cold']} kept in storage only, {len(s.get('errors') or [])} errors. "
                 f"Storage holds {s['stored_files']} files")
     return f"{mode}: {s['stored_files']} files in storage, {s.get('orphans', 0)} unreferenced objects"
@@ -334,10 +512,18 @@ def main():
     url = f"{scheme}://localhost:{port}/graphql"
     raw_args = input_data.get("args", {}) or {}
     task = raw_args.get("mode", "") if isinstance(raw_args, dict) else ""
-    mode = MODES.get(task)
+    mode = task if task == APPLY else MODES.get(task)
     if not mode and task not in OPERATIONS:
         log(f"Unknown task: {task!r}", "e")
         sys.exit(1)
+
+    if task == "folders":        # needs no settings, so each click is one call
+        try:
+            out = list_folders(raw_args.get("path"))
+        except OSError as e:
+            out = {"error": str(e)}
+        print(json.dumps({"output": out}))
+        return
 
     config_res = graphql_query(url, apikey, "query { configuration { plugins } }")
     plugins_config = ((config_res.get("data") or {}).get("configuration") or {}).get("plugins") or {}
@@ -352,7 +538,7 @@ def main():
         print(json.dumps({"output": out}))
         return
     cfg = settings_to_cfg(raw_settings)
-    sys.exit(run_task(mode, cfg, url, apikey))
+    sys.exit(run_task(mode, cfg, url, apikey, raw_args))
 
 
 if __name__ == "__main__":
