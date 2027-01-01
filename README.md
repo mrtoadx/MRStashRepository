@@ -24,7 +24,7 @@ To update or remove plugins, use **Installed Plugins** on the same page: **Check
 | Plugin | What it does |
 |---|---|
 | [MRStashHub](https://github.com/mrtoadx/MRStashHub) | One MRStash logo button in the navbar, with a menu that opens the other plugins' windows. Optional: without it, each plugin shows its own icon. |
-| [MRStashSanitize](https://github.com/mrtoadx/MRStashSanitize) | Finds tag-like words in filenames, removes them, renames the file and adds the matching Stash tags, after you review the changes. Can also tag everything in a library folder. |
+| [MRStashSanitize](https://github.com/mrtoadx/MRStashSanitize) | Finds tag-like words in filenames, removes them, renames the file and adds the matching Stash tags, after you review the changes. Its Organize tab moves scenes into one folder per studio or performer, with a plan first, disk space checks and undo. Can also tag everything in a library folder. |
 | [MRStashSourcerer](https://github.com/mrtoadx/MRStashSourcerer) | Downloads your Civitai collections into library folders and fills in scene details from Civitai, with a preview first. Can also tag everything in a library folder. |
 | [MRStashTranscode](https://github.com/mrtoadx/MRStashTranscode) | Converts H.264 scenes to H.265, one at a time or in a batch by tag. Adds a codec badge to scene pages. |
 | [MRStashVRTagger](https://github.com/mrtoadx/MRStashVRTagger) | Finds scenes that are missing the "Virtual Reality" tag or shouldn't have it. |
