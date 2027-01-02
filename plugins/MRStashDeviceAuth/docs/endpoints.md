@@ -25,6 +25,7 @@
 | GET | `/` | none | Static page pointing to Stash |
 | GET | `/plugins` | Bearer token | MRStash plugins the headset can drive (`enabled: false` unless **Plugin tools for headsets** is on) |
 | POST | `/plugins/run` | Bearer token | Start an allowlisted MRStash plugin task `{plugin, task, args}` → `{job_id}` |
+| POST | `/plugins/<id>/operation` | Bearer token | Run an allowlisted plugin operation `{operation, args}` → `{result}` (MRStashSanitize's Organize); what the plugin refuses is in `result.error` |
 | GET | `/plugins/<id>/assets/<file>` | Bearer token | A plugin task's report file (e.g. `audit.json`, `sanitize_report.json`) |
 | POST | `/plugins/<id>/folder-rules` | Bearer token | Save the Folder Tags rules of `MRStashSanitize` or `MRStashSourcerer` (`/plugins/sanitize/folder-rules` still works) |
 | GET | `/plugins/MRStashSourcerer/civitai-key` | Bearer token | `{saved}`: whether Sourcerer has a Civitai API key (never the key) |

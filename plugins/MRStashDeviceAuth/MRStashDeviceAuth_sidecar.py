@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """
-MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.16.0
+MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.17.0
 
 Flask HTTP server that runs inside the Stash Docker container on port 9997
 (configurable). Stash executes this via the plugin task system.
+
+Changelog v0.17.0
+-----------------
+- MRStashSanitize's Organize in the plugin tools (task #1882, the phone apps): its
+  tasks and report files are allowlisted, and POST /plugins/<id>/operation runs an
+  allowlisted plugin operation (runPluginOperation) and hands back its answer.
+  GET /plugins lists each plugin's `operations`.
 
 Changelog v0.16.0
 -----------------
@@ -157,9 +164,11 @@ Endpoints
     POST /display-mode/tag          Find or create one VR format tag {name} (VR180, VR180TB, …) → {id, name}
     POST /library/scan              Start a Stash library scan (saved Scan defaults) → {job_id, already_running}
     GET  /plugins                   MRStash plugins a headset can drive → {enabled, plugins:[{id, label,
-                                    installed, enabled, version, tasks}]}; enabled=false unless plugin_tools
+                                    installed, enabled, version, tasks, operations}]}; enabled=false unless plugin_tools
     POST /plugins/run               {plugin, task, args:{…}} → {job_id}. Allowlisted tasks and argument
                                     keys only (PLUGIN_TOOLS); progress via findJob on /graphql
+    POST /plugins/<id>/operation    {operation, args:{…}} → {result}. Allowlisted plugin operations with typed
+                                    arguments only (PLUGIN_TOOLS); what the plugin refuses is in result.error
     GET  /plugins/<id>/assets/<f>   A plugin task's report file (allowlisted names), e.g. audit.json
     POST /plugins/<id>/folder-rules {rules:[…]} Folder Tags rules of MRStashSanitize (also at the v0.9 path
                                     /plugins/sanitize/folder-rules) or MRStashSourcerer (merged into its settings)
@@ -2379,12 +2388,34 @@ def library_storage():
 # the plugin's own Stash UI polls. Nothing here runs unless an admin turns on
 # "plugin_tools" in the Device Auth Settings tab.
 
-# plugin id -> label, task name -> argument keys a device may pass, asset file pattern.
+# plugin id -> label, task name -> argument keys a device may pass, asset file pattern, and for some
+# operations: name (the plugin's `mode`) -> {argument key: type}.
 PLUGIN_TOOLS = {
     "MRStashSanitize": {
         "label":  "Filename Sanitizer",
-        "tasks":  {"Scan for Dirty Filenames": (), "Apply Sanitization": ("scene_ids",)},
-        "assets": re.compile(r"^sanitize_(status|report)\.json$"),
+        # Organize (MRStashSanitize 1.6.0+, task #1882). Apply and Undo only carry out a job the plugin itself
+        # made and saved in organize_prepare / organize_prepare_undo; a device never names a path to move.
+        "tasks":  {"Scan for Dirty Filenames": (), "Apply Sanitization": ("scene_ids",),
+                   "Organize: Plan": ("options", "run_id"),
+                   "Organize: Apply": ("run", "rules"),
+                   "Organize: Undo Last Run": ("run",),
+                   "Organize: Remove Empty Folders": ("folders", "run_id"),
+                   "Organize: Suggest With Local Model": ("run_id",),
+                   "Organize: Find Similar Folders": ("run_id",)},
+        # Not organize_suggest: that is for other tools on the server, not for a device.
+        "operations": {"organize_info": {},
+                       "organize_prepare": {"plan_id": str, "selected": str, "decisions": str},
+                       "organize_prepare_undo": {"run": str},
+                       "organize_results": {"run": str},
+                       "organize_cancel": {},
+                       "organize_empty_folders": {},
+                       "organize_backup": {},
+                       "organize_model_info": {},
+                       "organize_model_save": {"enabled": bool, "model": str, "address": str, "key": str, "ca": str,
+                                               "confirm": str, "forget": bool},
+                       "organize_model_groups": {},
+                       "organize_model_forget": {}},
+        "assets": re.compile(r"^(sanitize_(status|report)|organize_(status|plan))\.json$"),
     },
     "MRStashVRTagger": {
         "label":  "VR Tagger",
@@ -2429,7 +2460,9 @@ PLUGIN_TOOLS = {
     },
 }
 PLUGIN_TOOL_FORCED_ARGS = {("MRStashTranscode", "Transcode Scene"): {"copy_to_new": "true"}}
-PLUGIN_ARG_MAX_LEN      = 100_000       # scene_ids of a large Apply
+PLUGIN_ARG_MAX_LEN      = 1_000_000     # scene_ids of a large Apply, a long list of empty folders
+PLUGIN_OP_ARG_MAX_LEN   = 50_000_000    # organize_prepare: every selected scene and decision of a large library
+PLUGIN_OP_TIMEOUT       = 600           # seconds; checking a big plan looks at every file's folder on disk
 FOLDER_RULES_SETTING    = "folder_tag_rules"   # MRStashSanitize's and MRStashSourcerer's Folder Tags rules
 # Plugins whose folder_tag_rules a device may save (same rule format); "sanitize" is the v0.9 path.
 FOLDER_RULES_PLUGINS    = {"sanitize": "MRStashSanitize", "MRStashSanitize": "MRStashSanitize",
@@ -2481,7 +2514,7 @@ def _installed_plugins() -> dict:
 def plugin_tools_list():
     """
     The MRStash plugins a headset can drive: {enabled, plugins: [{id, label, installed,
-    enabled, version, tasks}]}. enabled=false (and no plugins) while plugin_tools is off,
+    enabled, version, tasks, operations}]}. enabled=false (and no plugins) while plugin_tools is off,
     so the headset can say where to turn it on.
     """
     token_id, name = _device_or_401()
@@ -2501,6 +2534,7 @@ def plugin_tools_list():
             "id": pid, "label": spec["label"], "installed": p is not None,
             "enabled": bool(p and p["enabled"]), "version": (p or {}).get("version"),
             "tasks": [t for t in spec["tasks"] if p and t in p["tasks"]],
+            "operations": list(spec.get("operations") or ()),
         })
     return jsonify({"enabled": True, "plugins": plugins})
 
@@ -2547,6 +2581,53 @@ def plugin_tools_run():
     job_id = (payload.get("data") or {}).get("runPluginTask")
     log.info("Device '%s' started %s / %s (job %s)", name, pid, task, job_id)
     return jsonify({"job_id": job_id})
+
+
+@app.post("/plugins/<plugin_id>/operation")
+def plugin_tools_operation(plugin_id: str):
+    """
+    Run an allowlisted plugin operation (runPluginOperation) and wait for its answer.
+    Body: {operation, args: {key: value}} → {result}. Only the operations and arguments in
+    PLUGIN_TOOLS pass, each of its type. What the plugin itself refuses comes back as
+    result.error, as its own page gets it. Argument values are never logged: one can be a key.
+    """
+    token_id, name = _device_or_401()
+    if token_id is None:
+        return name
+    if not _setting("plugin_tools"):
+        return _plugin_tools_off()
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    op = str(body.get("operation") or "")
+    spec = (PLUGIN_TOOLS.get(plugin_id) or {}).get("operations") or {}
+    if op not in spec:
+        return jsonify({"error": f"Not an allowed plugin operation: {plugin_id} / {op}"}), 400
+    raw_args = body.get("args") or {}
+    if not isinstance(raw_args, dict):
+        return jsonify({"error": "args must be an object"}), 400
+    args = {k: v for k, v in raw_args.items() if v is not None}
+    bad = [k for k, v in args.items() if k not in spec[op] or type(v) is not spec[op][k]]
+    if bad:
+        return jsonify({"error": f"Argument(s) not allowed for {op}: {', '.join(bad)}"}), 400
+    if any(isinstance(v, str) and len(v) > PLUGIN_OP_ARG_MAX_LEN for v in args.values()):
+        return jsonify({"error": "Argument too long"}), 400
+    try:
+        payload = _stash_gql("mutation Op($id: ID!, $args: Map) { runPluginOperation(plugin_id: $id, args: $args) }",
+                             {"id": plugin_id, "args": {**args, "mode": op}}, timeout=PLUGIN_OP_TIMEOUT)
+    except requests.exceptions.Timeout:
+        return jsonify({"error": "The plugin didn't answer in time."}), 504
+    except Exception as exc:
+        log.warning("Plugin operation %s / %s from '%s' failed: %s", plugin_id, op, name, exc.__class__.__name__)
+        return jsonify({"error": "Could not reach Stash."}), 502
+    err = _gql_errors(payload)
+    if err:
+        log.warning("Plugin operation %s / %s from '%s' rejected by Stash", plugin_id, op, name)
+        return jsonify({"error": err}), 502
+    result = (payload.get("data") or {}).get("runPluginOperation")
+    if not isinstance(result, dict):
+        return jsonify({"error": "The plugin gave no answer. See Stash's log."}), 502
+    log.info("Device '%s' ran %s / %s", name, plugin_id, op)
+    return jsonify({"result": result})
 
 
 @app.get("/plugins/<plugin_id>/assets/<filename>")

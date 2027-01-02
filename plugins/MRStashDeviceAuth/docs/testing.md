@@ -27,6 +27,11 @@ merged with the other settings, never echoed, junk refused, needs a token and
 plugin tools) and the masking of the key in `/graphql` answers (aliases, an empty
 key, other answers passed through byte for byte).
 
+`tests/test_organize_tools.py` fakes Stash and covers MRStashSanitize's Organize:
+which tasks, operations, arguments and types pass, that booleans stay booleans,
+plugin refusals and Stash errors, token and plugin tools, and that the model
+server's key isn't logged.
+
 ---
 
 Back to the [README](../README.md).

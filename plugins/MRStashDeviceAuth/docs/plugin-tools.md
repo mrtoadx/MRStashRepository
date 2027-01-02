@@ -22,6 +22,18 @@ for headsets** in Stash. While it is on:
   `bulkGalleryUpdate` from paired devices (`PLUGIN_TOOL_MUTATIONS`). The
   plugins' own UIs use these to create tags and tag everything under a folder.
 - Applying the Filename Sanitizer renames and moves files on disk.
+- **Organize (MRStashSanitize 1.6.0+, sidecar 0.17.0, task #1882):** the phone
+  apps plan, check, move, resume, undo and remove empty folders with the
+  plugin's own tasks, and `POST /plugins/MRStashSanitize/operation` runs the
+  plugin operations its Organize tab uses (`organize_info`, `organize_prepare`,
+  …; the list with argument types is in `PLUGIN_TOOLS`). A device can't name a
+  path to move: *Organize: Apply* only carries out a list the plugin checked and
+  saved on the server. It can back up Stash's database, and set up the local
+  model server with the plugin's own rules (only on the local network, confirmed
+  per address). The model server's API key goes in once and never comes back,
+  and the sidecar logs no argument values. `organize_suggest` is left out: it is
+  for other tools on the server. How the apps call it all is in MRStashiOS
+  `Shared/organize.md`.
 - **Sourcerer (MRStashSourcerer 2.4.0+, sidecar 0.12.0):** Civitai Info
   (preview/apply), its Folder Tags rules, *Look up Civitai metadata* and the
   Civitai collection sync (list the account's collections, add/remove/re-check

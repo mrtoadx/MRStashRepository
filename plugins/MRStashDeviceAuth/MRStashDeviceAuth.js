@@ -1,5 +1,10 @@
 /**
- * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.16.0
+ * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.17.0
+ *
+ * Changelog v0.17.0
+ * -----------------
+ * - Sidecar only: MRStashSanitize's Organize in the plugin tools, for the phone apps.
+ *   The "Plugin tools for headsets" description says so.
  *
  * Changelog v0.16.0
  * -----------------
@@ -924,7 +929,7 @@
                     "(drive, used and free space, library folder paths). Off: they get nothing."),
                 settingRow("plugin_tools", "Plugin tools for headsets",
                     "The MR Stash button in the headset's Stash Browser can run the MRStash plugins: Filename " +
-                    "Sanitizer (renames and moves files), Folder Tags, VR Tagger, Duplicate Manager scans and " +
+                    "Sanitizer (renames and moves files; its Organize moves scenes into other folders), Folder Tags, VR Tagger, Duplicate Manager scans and " +
                     "Transcode (writes new files next to the originals). Headsets can also create tags and " +
                     "change tags on many items at once.", { danger: true }),
                 ce("div", { className: "sda-section-label" }, "⚡ Skip the approval queue"),
