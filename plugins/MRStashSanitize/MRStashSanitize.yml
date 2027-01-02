@@ -1,6 +1,6 @@
 name: MRStashSanitize
 description: Detects tag-like tokens in filenames (_BigAss, #BlowJob, CamelCase, etc.), strips them, renames the file, and adds the corresponding Stash tags. Presents a batch review UI before applying any changes. Its Folder Tags tab tags everything under a library folder and can keep tagging new files added there. Its Organize tab moves scenes into one folder per studio or performer, with a plan first, disk space checks and undo.
-version: 1.6.3
+version: 1.7.0
 exec:
   - python3
   - "{pluginDir}/MRStashSanitize.py"
@@ -15,7 +15,7 @@ tasks:
     defaultArgs:
       mode: Apply Sanitization
   - name: "Organize: Plan"
-    description: Works out which studio or performer folder each scene belongs in. Moves nothing. Uses the options last set in the Organize tab.
+    description: Works out which studio or performer folder each scene belongs in. Moves nothing. Asks the local model too, if one is connected. Uses the options last set in the Organize tab.
     defaultArgs:
       mode: "Organize: Plan"
   - name: "Organize: Apply"
@@ -27,7 +27,7 @@ tasks:
     defaultArgs:
       mode: "Organize: Undo Last Run"
   - name: "Organize: Suggest With Local Model"
-    description: Asks a model on your own local model server about the scenes under Needs review. Off until you turn it on in the Organize tab. Changes nothing in the library.
+    description: Asks a model on your own local model server about the scenes that the rules can't place or that lack a studio or performers, as Make plan does, without a time limit. Off until you turn it on in the Organize tab. Changes nothing in the library.
     defaultArgs:
       mode: "Organize: Suggest With Local Model"
   - name: "Organize: Find Similar Folders"

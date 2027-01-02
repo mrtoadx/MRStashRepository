@@ -11,6 +11,7 @@ State is in <Stash config folder>/mrstash-sanitize/, so a plugin update can't wi
   placed.json       scenes put somewhere by hand         suggestions.json   suggestions from other tools
   local_model.key   the model server's key (0600) model.json         the model server: on or off, address, model
   model_cache.jsonl what the model answered      model_groups.json  folders that may be one studio
+  model_answers.json  which scenes it was asked about, the guesses it turned down, and how the last time went
 The tab reads assets/organize_plan.json and assets/organize_status.json.
 """
 
@@ -32,6 +33,7 @@ RULES_SETTING = "folder_tag_rules"
 MODEL_TASKS = {"Organize: Suggest With Local Model": "model", "Organize: Find Similar Folders": "groups"}
 TASKS = (*MODEL_TASKS, "Organize: Plan", "Organize: Apply", "Organize: Undo Last Run", "Organize: Remove Empty Folders")
 PAGE = 500
+MODEL_TIME, MODEL_WAIT = 600, 30    # seconds: how long Make plan asks the local model, and waits for one that is busy
 
 SCENE_FIELDS = """id title studio { id } performers { id }
   files { id path size zip_file { id } fingerprints { type value } }"""
@@ -243,6 +245,8 @@ def read_suggestions(state, lib):
             sid, s = op.normalize_suggestion(raw, lib["studios"], lib["performers"])
         except ValueError:
             continue
+        if s["source"] == ai.SOURCE and raw.get("sure") is True and not s["kind"].startswith("new_"):
+            s["sure"] = True
         out.setdefault(sid, []).append(s)
     for v in out.values():
         v.sort(key=lambda s: -s["confidence"])
@@ -251,12 +255,26 @@ def read_suggestions(state, lib):
 
 # ── Plan ──────────────────────────────────────────────────────────────────────
 
-def task_plan(stash, state, args):
+def _build(state, lib, options, model=True, **kw):
+    """The plan with everything that is known besides the library. model=False: as if the local model had never been asked."""
+    found = read_suggestions(state, lib)
+    if not model:
+        found = {k: [x for x in v if x["source"] != ai.SOURCE] for k, v in found.items()}
+    vols = oa.Volumes()
+    plan = op.build_plan(lib, options, op.Disk(), vols, suggestions=found, placed=read_json(state.path("placed.json"), {}),
+                         answers=_answers(state).get("scenes") if model else None, **kw)
+    plan["space"] = op.space_check([r for r in plan["rows"] if r["status"] == "move"], vols, plan["options"]["reserve_bytes"])
+    return plan
+
+
+def task_plan(stash, state, args, local=None, sleep=time.sleep):
     options = args.get("options")
     options = json.loads(options) if isinstance(options, str) and options else options or read_json(state.path("options.json"))
     if not options:
         raise UserError("Open the Organize tab first: pick a destination and press Make plan.")
-    run = str(args.get("run_id") or "")
+    run, cancel, local = str(args.get("run_id") or ""), state.path("cancel"), local or _local(state)
+    if os.path.exists(cancel):
+        os.unlink(cancel)
     st = {"status": "running", "task": "plan", "run_id": run}
     state.status(**st, message="Reading the library…", progress=1)
 
@@ -264,21 +282,27 @@ def task_plan(stash, state, args):
         state.status(force=False, **st, message=f"Reading scenes {got}/{total}…", progress=2 + int(48 * got / max(total, 1)))
         _log("p", 0.5 * got / max(total, 1))
     lib = load_library(stash, reading)
-    vols = oa.Volumes()
 
     def planning(n, total):
         state.status(force=False, **st, message=f"Planning {n}/{total}…", progress=50 + int(45 * n / max(total, 1)))
         _log("p", 0.5 + 0.45 * n / max(total, 1))
-    plan = op.build_plan(lib, options, op.Disk(), vols, suggestions=read_suggestions(state, lib),
-                         placed=read_json(state.path("placed.json"), {}), progress=planning)
-    plan["space"] = op.space_check([r for r in plan["rows"] if r["status"] == "move"], vols, plan["options"]["reserve_bytes"])
+    plan = _build(state, lib, options, progress=planning)
     plan["generated_at"] = int(time.time())
     plan["plan_id"] = f"{int(time.time() * 1000)}"
-    write_json(state.path("library.json"), {"plan_id": plan["plan_id"], "library": lib})
+    saved, path = {"plan_id": plan["plan_id"], "library": lib}, os.path.join(state.assets, "organize_plan.json")
+    asks = local.settings["enabled"] and plan["options"]["ask_model"]
+    _save_run(state, {"state": "not_asked" if local.settings["enabled"] else "off"})
+    _tell_model(state, plan)
+    write_json(state.path("library.json"), saved)
     write_json(state.path("options.json"), plan["options"])
-    write_json(os.path.join(state.assets, "organize_plan.json"), plan)
+    write_json(path, plan)                          # complete without the model, whatever happens to that
+    if asks:
+        # The plan is there from here on, so this part looks like the model's own task: it can be stopped.
+        now, until = {"done": 0, "failed": 0, "skipped": 0, "total": 0, "progress": 1}, time.monotonic() + MODEL_TIME
+        _ask(state, {**st, "task": "model"}, now, local, sleep, lib, plan["options"], lambda: time.monotonic() > until, MODEL_WAIT, "The plan is made. ")
+        plan = _rebuild(state, path, plan, saved)
     c = plan["counts"]
-    msg = f"{c['move']} scenes to move, {c['review']} need a decision, {c['in_place']} already in place."
+    msg = f"{c['move']} scenes to move, {c['review']} need a decision, {c['in_place']} already in place." + (" " + plan["model"]["message"] if asks else "")
     state.status(**{**st, "status": "done"}, message=msg, progress=100)
     _log("i", "Organize plan: " + msg)
 
@@ -287,7 +311,7 @@ def task_plan(stash, state, args):
 
 def _job_rows(rows):
     return [{"id": r["id"], "title": r["title"], "basis": r["basis"], "basis_id": r["basis_id"], "manual": r["manual"],
-             "assign": r["assign"], "create": r["create"], "set_title": r["set_title"], "dest_folder": r["dest_folder"],
+             "assign": r["assign"], "create": r["create"], "save_details": r["save_details"], "set_title": r["set_title"], "dest_folder": r["dest_folder"],
              "files": [{k: f[k] for k in ("id", "old", "new", "size", "sidecars")} for f in r["files"]]} for r in rows]
 
 
@@ -301,7 +325,8 @@ def op_prepare(stash, state, args):
     if not selected:
         raise UserError("Nothing is selected.")
     vols = oa.Volumes()
-    plan = op.build_plan(lib, options, op.Disk(), vols, decisions=decisions, selected=selected)
+    plan = op.build_plan(lib, options, op.Disk(), vols, decisions=decisions, selected=selected,
+                         suggestions=read_suggestions(state, lib), answers=_answers(state).get("scenes"))
     rows = [r for r in plan["rows"] if r["status"] == "move"]
     space = op.space_check(rows, vols, plan["options"]["reserve_bytes"])
     run = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid() % 1000:03d}"
@@ -310,7 +335,7 @@ def op_prepare(stash, state, args):
     if rows and space["fits"]:
         write_json(state.path("jobs", run + ".json"), job)
     return {"run": run if rows and space["fits"] else None, "rows": len(rows), "files": sum(len(op.moves_of(r)) for r in rows),
-            "sidecars": sum(len(f["sidecars"]) for r in rows for f in r["files"]), "assign": sum(r["assign"] for r in rows),
+            "sidecars": sum(len(f["sidecars"]) for r in rows for f in r["files"]), "assign": sum(r["assign"] for r in rows), "details": sum(bool(r["save_details"]) for r in rows), "model": sum(r["basis"] == "model" for r in rows),
             "create": sorted({r["basis_id"].split(":", 1)[1] for r in rows if r["create"]}, key=str.casefold),
             "create_scenes": sum(r["create"] for r in rows), "titles": sum(bool(r["set_title"]) for r in rows),
             "bytes": sum(f["size"] for r in rows for f in op.moves_of(r)),
@@ -368,7 +393,7 @@ def _check_row(row, scene, kind):
         return "The scene has other files now. Make a new plan."
     if row["basis"] == "studio" and (scene.get("studio") or {}).get("id") != row["basis_id"]:
         return "The scene's studio changed since the plan. Make a new plan."
-    if row["basis"] in ("performer", "unsorted") and scene.get("studio"):
+    if row["basis"] in ("performer", "unsorted", "model") and scene.get("studio") and f'studio:{scene["studio"]["id"]}' != row["basis_id"]:
         return "The scene has a studio now. Make a new plan."
     if row["basis"] == "performer" and row["basis_id"] not in [p["id"] for p in scene["performers"]]:
         return "The scene's performers changed since the plan. Make a new plan."
@@ -500,8 +525,11 @@ def run_job(stash, state, job, args, volumes=None):
     before = journal.read()
     finished = {k: r for k, r in oa.row_results(before).items() if r["status"] == "done"}
     here = {m["new"]: m["old"] for m in oa.net_moves(before)}       # moved by an earlier part of this run
-    assigned, titled = ({e["row"]: e for e in state.journal(job["of"]).read() if e["ev"] == ev} if kind == "undo" else {}
-                        for ev in ("assigned", "titled"))
+    was = state.journal(job["of"]).read() if kind == "undo" else []
+    titled, assigned = {e["row"]: e for e in was if e["ev"] == "titled"}, {}
+    for e in was:
+        if e["ev"] == "assigned":
+            assigned.setdefault(e["row"], []).append(e)
     journal.add("run", kind=kind, rows=len(job["rows"]), of=job.get("of"))
     for r in job["rows"]:
         if r["id"] not in finished:
@@ -560,6 +588,13 @@ def run_job(stash, state, job, args, volumes=None):
                         journal.add("assigned", row=row["id"], **{"kind": a["kind"], "id": a["id"]})
                 except oa.MoveError as e:
                     problems.append(f"Moved, but the suggestion wasn't saved on the scene: {e}")
+            if row.get("save_details") and not scene["performers"]:
+                try:
+                    for pid in row["save_details"]:
+                        a = _assign(stash, {"id": row["id"], "basis_id": f"performer:{pid}"}, scene, journal)
+                        journal.add("assigned", row=row["id"], **{"kind": a["kind"], "id": a["id"]})
+                except oa.MoveError as e:
+                    problems.append(f"Moved, but a performer wasn't saved on the scene: {e}")
             if row.get("set_title") and not scene.get("title"):
                 try:
                     _set_title(stash, row["id"], row["set_title"])
@@ -568,8 +603,8 @@ def run_job(stash, state, job, args, volumes=None):
                     problems.append(f"Moved, but the title wasn't saved: {e}")
             if kind == "undo" and row["id"] in titled and scene.get("title") == titled[row["id"]]["title"]:
                 _set_title(stash, row["id"], "")
-            if kind == "undo" and row["id"] in assigned:
-                _unassign(stash, row["id"], assigned[row["id"]], scene)
+            for a in assigned.get(row["id"], ()):
+                _unassign(stash, row["id"], a, scene)
             place(row)
             journal.add("row", row=row["id"], status="done", notes=problems)
             counts["done"] += 1
@@ -649,6 +684,7 @@ def _refresh_plan(state, events):
         for r in plan["rows"]:
             if r["id"] in res:
                 r["last_error"] = res[r["id"]].get("error", "")
+        _tell_model(state, plan)
         write_json(path, plan)
     if saved and moved:
         for s in saved["library"]["scenes"]:
@@ -780,6 +816,83 @@ def _local(state):
     return lm.LocalModel(state.dir)
 
 
+def _answers(state):
+    return read_json(state.path("model_answers.json")) or {}
+
+
+def _save_run(state, run, scenes=None):
+    """How asking went this time, and what was asked so far. `state`: off | not_asked | done | stopped | error, `why` for an error."""
+    lm.write_private(state.path("model_answers.json"), {"run": {"at": int(time.time()), **run}, "scenes": _answers(state).get("scenes") or {} if scenes is None else scenes})
+
+
+def _tell_model(state, plan):
+    """plan["model"]: what the local model did for this plan as a whole, in numbers and in words, and if nothing, why."""
+    run, c = _answers(state).get("run") or {"state": "not_asked"}, op.model_counts(plan["rows"])
+    n = lambda k, one, many=None: f"{k} {one if k == 1 else many or one + 's'}"
+    for r in plan["rows"]:
+        if r["status"] == "review" and not r.get("model") and r["basis"] is None and run["state"] in ("done", "stopped", "error"):
+            r["model"] = {"result": "none", "say": "The local model hasn't given an answer for this scene.", "rejected": [], "where": ""}
+    did = bool(c["placed"] or c["suggested"] or c["rejected"] or c["details"])
+    share = "none" if not did else "all" if c["move"] and c["move_model"] == c["move"] else "part"
+    say, total = [], run.get("total", 0)
+    if share == "all":
+        say.append(f"The local model placed all {n(c['move'], 'scene')} to move." if c["move"] > 1 else "The local model placed the one scene to move.")
+    elif did:
+        say.append(f"The local model made part of this plan. Of {n(c['move'], 'scene')} to move it placed {c['move_model']}; the rules placed the rest.")
+    else:
+        say.append("The local model did nothing for this plan; the rules made all of it.")
+    more = [t for k, t in ((c["placed"] - c["move_model"], f"placed {n(c['placed'] - c['move_model'], 'scene')} that still {'needs' if c['placed'] - c['move_model'] == 1 else 'need'} your OK"),
+                           (c["suggested"], f"made a suggestion for {n(c['suggested'], 'scene')} under Needs review"),
+                           (c["rejected"], f"turned down {n(c['rejected'], 'wrong guess', 'wrong guesses')} of the rules"),
+                           (c["details"], f"found performers for {n(c['details'], 'scene')} that had none"),
+                           (did and c["unknown"], f"couldn't tell for {n(c['unknown'], 'scene')}")) if k]
+    if more:
+        say.append("It " + op._list(more) + ".")
+    if run["state"] == "off":
+        say.append("It is switched off" + ("; these are its earlier answers." if did else ", or none is connected."))
+    elif run["state"] == "not_asked":
+        say.append("It wasn't asked this time" + ("; these are its earlier answers." if did else "."))
+    elif run["state"] == "error":
+        say.append(("Then it stopped working: " if run.get("answered") else "It couldn't be asked: ") + run.get("why", ""))
+    elif not total and not did:
+        say.append("There was nothing for it to do: no scene is open, and no name in Stash is in sight for the scenes that lack a studio or performers.")
+    elif not did:
+        say.append(f"It looked at {n(run.get('answered', 0), 'scene')} and was sure of no studio or performer in the names.")
+    if run.get("failed"):
+        say.append(f"{n(run['failed'], 'scene')} got no usable answer.")
+    if run.get("left") and run["state"] != "error":
+        say.append(("It was stopped. " if run["state"] == "stopped" else "") + f"{n(run['left'], 'scene')} {'is' if run['left'] == 1 else 'are'} still to be asked about; Ask the local model goes on with them.")
+    elif run["state"] == "stopped":
+        say.append("It was stopped.")
+    plan["model"] = {**run, **c, "share": share, "message": " ".join(say)}
+
+
+def _ask(state, st, now, local, sleep, lib, options, enough, wait, lead=""):
+    """Ask about the scenes that need it and keep the answers. Returns (state, error text, counts, {scenes with an answer})."""
+    cancel = state.path("cancel")
+
+    def report(done, failed, total, message="Asking the local model…"):
+        now.update(done=done, failed=failed, total=total, progress=max(1, int(100 * (done + failed) / max(total, 1))))
+        state.status(**st, **now, message=lead + message)
+        _log("p", (done + failed) / max(total, 1))
+    asker = ai.Asker(local, lambda: os.path.exists(cancel), lambda text: state.status(**st, **now, message=lead + text), sleep, wait)
+    state.status(**st, **now, message=lead + "Looking for the local model…")
+    end, error = "done", ""
+    try:
+        found, asked, counts = ai.run(asker, ai.Cache(state.path("model_cache.jsonl")), _build(state, lib, options, model=False), lib, report, enough)
+    except (lm.Stopped, lm.LocalError) as e:
+        found, asked, counts = e.partial
+        end, error = ("stopped", "") if isinstance(e, lm.Stopped) else ("error", str(e))
+    whole = end == "done" and not counts["left"]
+    old = (read_json(state.path("suggestions.json")) or {}).get("suggestions", [])
+    kept = [s for s in old if s.get("source") != ai.SOURCE or (not whole and str(s.get("scene_id")) not in asked)]
+    lm.write_private(state.path("suggestions.json"), {"version": 1, "suggestions": kept + found})
+    _save_run(state, {"state": end, "why": error, "model": getattr(counts, "model", ""), "answered": len(asked),
+                      **{k: counts[k] for k in ("total", "failed", "refused", "left")}},
+              {**({} if whole else _answers(state).get("scenes") or {}), **asked})
+    return end, error, counts, asked
+
+
 def task_model(stash, state, args, kind="model", local=None, sleep=time.sleep):
     """Ask the local model about Needs review (kind "model") or about folder names that look alike ("groups")."""
     local = local or _local(state)
@@ -794,44 +907,40 @@ def task_model(stash, state, args, kind="model", local=None, sleep=time.sleep):
         os.unlink(cancel)
     lib, st = saved["library"], {"status": "running", "task": kind, "run_id": run}
     now = {"done": 0, "failed": 0, "skipped": 0, "total": 0, "progress": 1}
-
-    def report(done, failed, total, message="Asking the local model…"):
-        now.update(done=done, failed=failed, total=total, progress=max(1, int(100 * (done + failed) / max(total, 1))))
-        state.status(**st, **now, message=message)
-        _log("p", (done + failed) / max(total, 1))
-    asker = ai.Asker(local, lambda: os.path.exists(cancel), lambda text: state.status(**st, **now, message=text), sleep)
-    state.status(**st, **now, message="Looking for the local model…")
-    error, end = None, "done"
     if kind == "groups":
-        try:
-            groups, counts = ai.run_groups(asker, plan, lib, report)
-        except lm.Stopped:
-            return _model_end(state, st, now, "cancelled", "Stopped. Nothing was changed.")
-        except lm.LocalError as e:
-            raise UserError(str(e))
-        lm.write_private(state.path("model_groups.json"), {"plan_id": plan["plan_id"], "groups": groups})
-        n = len(groups)
-        msg = f"{n} group{'' if n == 1 else 's'} of folders that may be one studio." if groups else "No folder names that clearly belong together."
-        return _model_end(state, st, now, "done", msg)
-    try:
-        found, asked, counts = ai.run(asker, ai.Cache(state.path("model_cache.jsonl")), plan, lib, report)
-    except (lm.Stopped, lm.LocalError) as e:
-        found, asked, counts = e.partial
-        end, error = ("cancelled", None) if isinstance(e, lm.Stopped) else ("error", str(e))
-    old = (read_json(state.path("suggestions.json")) or {}).get("suggestions", [])
-    kept = [s for s in old if s.get("source") != ai.SOURCE or (end != "done" and str(s.get("scene_id")) not in asked)]
-    lm.write_private(state.path("suggestions.json"), {"version": 1, "suggestions": kept + found})
-    _show_suggestions(state, path, plan, saved)
+        return _task_groups(state, st, now, local, sleep, plan, lib)
+    end, error, counts, asked = _ask(state, st, now, local, sleep, lib, plan["options"], lambda: False, ai.WAIT)
+    plan = _rebuild(state, path, plan, saved)
     if error and not asked:
         raise UserError(error)
     msg = f"{counts['suggested']} scenes got a suggestion, {counts['unknown']} stay unknown" \
         + (f", {counts['failed']} got no usable answer" if counts["failed"] else "") \
-        + (f", {counts['refused']} requests were refused by the model" if counts["refused"] else "") + "."
-    if end == "cancelled":
+        + (f", {counts['refused']} requests were refused by the model" if counts["refused"] else "") + "." \
+        + (f" It placed {plan['model']['placed']} under To move." if plan["model"]["placed"] else "")
+    if end == "stopped":
         msg = "Stopped. " + msg + " Start it again to go on with the rest."
     elif error:
         msg = error + " So far: " + msg
-    _model_end(state, st, now, end, msg)
+    _model_end(state, st, now, {"stopped": "cancelled"}.get(end, end), msg)
+
+
+def _task_groups(state, st, now, local, sleep, plan, lib):
+    def report(done, failed, total):
+        now.update(done=done, failed=failed, total=total, progress=max(1, int(100 * (done + failed) / max(total, 1))))
+        state.status(**st, **now, message="Asking the local model…")
+        _log("p", (done + failed) / max(total, 1))
+    asker = ai.Asker(local, lambda: os.path.exists(state.path("cancel")), lambda text: state.status(**st, **now, message=text), sleep)
+    state.status(**st, **now, message="Looking for the local model…")
+    try:
+        groups, _ = ai.run_groups(asker, plan, lib, report)
+    except lm.Stopped:
+        return _model_end(state, st, now, "cancelled", "Stopped. Nothing was changed.")
+    except lm.LocalError as e:
+        raise UserError(str(e))
+    lm.write_private(state.path("model_groups.json"), {"plan_id": plan["plan_id"], "groups": groups})
+    n = len(groups)
+    msg = f"{n} group{'' if n == 1 else 's'} of folders that may be one studio." if groups else "No folder names that clearly belong together."
+    return _model_end(state, st, now, "done", msg)
 
 
 def _model_end(state, st, now, status, msg):
@@ -839,16 +948,18 @@ def _model_end(state, st, now, status, msg):
     _log("e" if status == "error" else "i", "Organize: " + msg)
 
 
-def _show_suggestions(state, path, plan, saved):
-    """Put the suggestions into the plan that is shown, without reading the library again or losing decisions."""
-    lib = saved["library"]
-    fresh = op.build_plan(lib, plan["options"], op.Disk(), oa.Volumes(), suggestions=read_suggestions(state, lib),
-                          placed=read_json(state.path("placed.json"), {}))
-    found = {r["id"]: r["suggestions"] for r in fresh["rows"]}
-    for r in plan["rows"]:
-        if r["status"] == "review" and r["id"] in found:
-            r["suggestions"] = found[r["id"]]
-    write_json(path, plan)
+def _rebuild(state, path, plan, saved):
+    """Work the shown plan out again with what the local model has said by now, without reading the library again. It keeps its id,
+    so the user's decisions stay with it."""
+    fresh = _build(state, saved["library"], plan["options"])
+    errors = {r["id"]: r["last_error"] for r in plan["rows"] if r.get("last_error")}
+    for r in fresh["rows"]:
+        if r["id"] in errors:
+            r["last_error"] = errors[r["id"]]
+    fresh.update({k: plan[k] for k in ("plan_id", "generated_at") if k in plan})
+    _tell_model(state, fresh)
+    write_json(path, fresh)
+    return fresh
 
 
 def _model(fn):
@@ -881,13 +992,13 @@ def op_model_forget(state, args):
     with state.lock():
         old = (read_json(state.path("suggestions.json")) or {}).get("suggestions", [])
         lm.write_private(state.path("suggestions.json"), {"version": 1, "suggestions": [s for s in old if s.get("source") != ai.SOURCE]})
-        for name in ("model_cache.jsonl", "model_groups.json"):
+        for name in ("model_cache.jsonl", "model_groups.json", "model_answers.json"):
             if os.path.exists(state.path(name)):
                 os.unlink(state.path(name))
         path = os.path.join(state.assets, "organize_plan.json")
         plan, saved = read_json(path), read_json(state.path("library.json"))
         if plan and saved and plan.get("plan_id") == saved["plan_id"]:
-            _show_suggestions(state, path, plan, saved)
+            _rebuild(state, path, plan, saved)
     return {"ok": True}
 
 

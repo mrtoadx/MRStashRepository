@@ -6,6 +6,8 @@ See README.md, "Organize", for the rules and for the suggestion interface.
 """
 
 import difflib
+import hashlib
+import json
 import os
 import re
 import unicodedata
@@ -27,7 +29,10 @@ DEFAULT_OPTIONS = {
     "include_gallery_folders": False,
     "keep_placed": True,           # leave files alone that were put somewhere by hand in an earlier run
     "reserve_bytes": None,         # None: the larger of 10 GB and 5 percent of the drive
+    "ask_model": True,             # Make plan also asks the local model, if one is connected
+    "model_places": True,          # what it is sure of goes to To move; off: everything it says waits under Needs review
 }
+MODEL = "local model"              # the source of its suggestions
 CHOICES = {"multi_performer": ("review", "first", "favorite"), "filenames": ("keep", "clean"),
            "collision": ("review", "suffix")}
 
@@ -53,6 +58,17 @@ virtual vr hd uhd sd xxx web original originals raw edit edited final preview tr
 episode volume vol disc disk cd dvd bluray remaster remastered uncut special edition compilation interview behind live
 stream cam solo duo trio group public private premium free fan fans only classic vintage retro art nature sweet sexy
 fun wild pure perfect secret first last one two three four five six seven eight nine ten
+""".split())
+
+# Words after a first name that are no last name: "Jessica gets a visit" may well be about a performer called just Jessica.
+NO_LAST_NAMES = set("""
+a an as at be by do go he if in is it me my no of on or so to up us vs we about after again all alone also am are around back because been before
+being both but came can come comes could did does down during each else ever every first for from gave get gets getting give gives go goes got had
+has have her here hers him his how into is it its join joins just know knows let lets like likes look looks loves made make makes meet meets more
+most much must need needs never next not now off on once onto or other our out over own plays please plus put puts ready shows she should some
+soon still such take takes tells than that their them then there these they this those through till time today together too tries under until up
+upon us very visits wants was we well went were what when where which while who whose why will wins with without works would yes yet you your
+feat featuring ft starring presents part pt clip take test new mp mkv avi com net org www
 """.split())
 
 
@@ -147,6 +163,18 @@ def tokens(text):
     return [t.casefold() for t in re.findall(r"[^\W\d_]+|\d+", s)]
 
 
+def _marked(text):
+    """[(word as tokens() gives it, starts with a capital, something like a comma or " - " stands before it)]"""
+    s = _fold(text).replace("&", " and ")
+    s = re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", s)
+    out, end = [], 0
+    for m in re.finditer(r"[^\W\d_]+|\d+", s):
+        gap = s[end:m.start()]
+        out.append((m[0].casefold(), m[0][0].isupper(), not out or bool(re.search(r"[,;+/|()\[\]{}:!?]|\s[-\u2013\u2014~]+\s|--|_-_", gap))))
+        end = m.end()
+    return out
+
+
 class NameIndex:
     """Studio and performer names and aliases, looked up as whole runs of words (longest first)."""
 
@@ -155,6 +183,7 @@ class NameIndex:
     def __init__(self, common=()):
         self.by_key = {}
         self.common = COMMON_WORDS | {"".join(tokens(c)) for c in common}
+        self.first_names, self.last_names = set(), set()    # of performers
 
     def add(self, kind, id_, name, aliases=()):
         for i, n in enumerate([name] + list(aliases or [])):
@@ -162,14 +191,43 @@ class NameIndex:
             key = "".join(words)
             if len(key) < 3 or key.isdigit():
                 continue
+            if kind == "performer" and len(words) > 1:
+                self.first_names.add(words[0])
+                self.last_names.add(words[-1])
             hits = self.by_key.setdefault(key, [])
             if not any(h["kind"] == kind and h["id"] == id_ for h in hits):
                 hits.append({"kind": kind, "id": id_, "name": name, "matched": n, "alias": i > 0, "words": words})
 
+    def someone_else(self, text, word, marked=None):
+        """Whether a performer's one-word name in text is only half of somebody else's name, as "Jessica" in "Jessica Jones" is.
+        2: clearly everywhere it stands; 1: it may be; 0: it stands alone somewhere."""
+        m = _marked(text) if marked is None else marked
+        found = [self._half(m, i) for i in range(len(m)) if m[i][0] == word]
+        return min(found, default=0)
+
+    def _half(self, m, i):
+        n, (word, capital, _) = len(m), m[i]
+
+        def named(j):                               # a word or run from here on is a name, a tag or an ordinary word by itself
+            return any(k in self.by_key or k in self.common for k in ("".join(w for w, _, _ in m[j:e]) for e in range(j + 1, min(n, j + 4) + 1)))
+        if i and not m[i][2] and m[i - 1][0] in self.first_names and m[i - 1][1] >= capital and not named(i - 1):
+            return 2                                # "Lisa Ann" isn't Ann
+        if i + 1 >= n or m[i + 1][2]:
+            return 0
+        after, cap, _ = m[i + 1]
+        if not after.isalpha() or len(after) < 3:
+            return 0
+        if after in self.last_names and after not in NO_LAST_NAMES and cap >= capital:
+            return 2
+        if after in NO_LAST_NAMES or (len(after) > 4 and after.endswith("ing")) or (capital and not cap) or named(i + 1):
+            return 0
+        ends = i + 2 >= n or m[i + 2][2] or m[i + 2][0].isdigit() or m[i + 2][0] in self.common or m[i + 2][0] in NO_LAST_NAMES
+        return 2 if capital and cap and m[i][2] and ends else 1
+
     def find(self, text, whole=False):
         """Matches in text. whole=True also accepts a short or common name when it is the entire text."""
         words = tokens(text)
-        out, used, n = [], [False] * len(words), len(words)
+        out, used, n, marked = [], [False] * len(words), len(words), None
         for size in range(min(n, self.MAX_WORDS), 0, -1):
             for i in range(n - size + 1):
                 if any(used[i:i + size]):
@@ -187,6 +245,10 @@ class NameIndex:
                     weak = single and (len(key) < 5 or key in self.common)
                     if weak and not (whole and is_all):
                         continue
+                    if size == 1 and h["kind"] == "performer" and not is_all:
+                        marked = marked or _marked(text)
+                        if self._half(marked, i):
+                            continue        # a first name alone, and another last name follows
                     ok.append({**h, "all": is_all, "start": i == 0, "single": single, "weak": weak, "pos": i})
                 if ok:
                     for j in range(i, i + size):
@@ -256,12 +318,26 @@ def _initials(name):
     return "".join(w[0] for w in words).casefold() if len(words) >= 3 else ""
 
 
-def support(name, text):
-    """0 to 1: how well a name is found in a text, as a run of whole words. 1: it is there; 0.6: only its initials are."""
-    key, words = key_of(name), tokens(text)
+def _another_person(key, run, first, last):
+    """Whether two run-together full names share a first or last name and clearly differ in the other one."""
+    if run.startswith(first):
+        a, b = key[len(first):], run[len(first):]
+        if not b:
+            return True                             # the first name alone says nothing
+        return not a.startswith(b) and difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() < 0.7
+    if len(last) >= 4 and run.endswith(last):
+        a, b = key[:-len(last)], run[:-len(last)]
+        return not b or (len(b) > 1 and difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() < 0.5)
+    return False
+
+
+def support(name, text, person=False):
+    """0 to 1: how well a name is found in a text, as a run of whole words. 1: it is there; 0.6: only its initials are.
+    person: a performer's name, where the same first name with another last name is somebody else."""
+    key, words, parts = key_of(name), tokens(text), tokens(name)
     if not key or not words:
         return 0.0
-    best, n = 0.0, len(tokens(name))
+    best, n, person = 0.0, len(parts), person and len(parts) > 1
     short = _initials(name)
     if short and short in words:
         best = 0.6
@@ -273,15 +349,15 @@ def support(name, text):
                 return 1.0
             if len(run) > 1.5 * len(key) + 2:
                 break
-            if min(len(run), len(key)) >= 5 and run[0] == key[0]:
+            if min(len(run), len(key)) >= 5 and run[0] == key[0] and not (person and _another_person(key, run, parts[0], parts[-1])):
                 m = difflib.SequenceMatcher(None, key, run, autojunk=False)
                 if m.real_quick_ratio() > best and m.quick_ratio() > best:
                     best = max(best, m.ratio())
     return round(min(best, 0.99), 2)
 
 
-def support_in(name, texts):
-    return max((support(name, t) for t in texts), default=0.0)
+def support_in(name, texts, person=False):
+    return max((support(name, t, person) for t in texts), default=0.0)
 
 
 def is_weak(name):
@@ -298,9 +374,11 @@ class Names:
 
     def __init__(self, lib):
         self.entries, self.grams, self.initials, self.by_key, self.spellings = [], {}, {}, {}, {}
+        self.index = NameIndex(common=lib.get("tags") or ())
         for kind, table in (("studio", lib["studios"]), ("performer", lib["performers"])):
             for id_, e in table.items():
                 self.spellings[kind, id_] = [e["name"]] + list(e.get("aliases") or [])
+                self.index.add(kind, id_, e["name"], e.get("aliases"))
                 for n in self.spellings[kind, id_]:
                     self.by_key.setdefault((kind, key_of(n)), set()).add(id_)
                     if is_weak(n):
@@ -311,6 +389,34 @@ class Names:
                         self.grams.setdefault(g, []).append(i)
                     if _initials(n):
                         self.initials.setdefault(_initials(n), []).append(i)
+
+    def support(self, kind, id_, texts):
+        """How well a studio or performer is found in some texts, by any of its names. A performer's one-word name counts less
+        where a last name may follow, and not at all where one clearly does."""
+        best = 0.0
+        for n in self.spellings[kind, id_]:
+            words = tokens(n)
+            for t in texts:
+                s = support(n, t, kind == "performer")
+                if s == 1 and kind == "performer" and len(words) == 1:
+                    s = (1.0, 0.8, 0.0)[self.index.someone_else(t, words[0])]
+                best = max(best, s)
+        return best
+
+    def backed(self, kind, id_, texts):
+        """Which of a scene's names ("file", "title", "folder") really has this studio or performer in it, or "". For a name that
+        is only misspelled there, or stands there as a whole and belongs to nobody else."""
+        for where in ("file", "title", "folder"):
+            for part in (texts.get(where) or "").split(" / "):
+                for n in self.spellings.get((kind, id_), ()):
+                    s = support(n, part, kind == "performer")
+                    if ALIKE <= s < 1 and len(key_of(n)) >= 8 and not is_weak(n):
+                        return where
+                    if s == 1:
+                        for hits in self.index.find(part, whole=where == "folder"):
+                            if [h["id"] for h in hits if h["kind"] == kind] == [id_]:
+                                return where
+        return ""
 
     def find(self, texts, most=PER_SCENE):
         """[(score, kind, id)] for both kinds, best first."""
@@ -326,9 +432,10 @@ class Names:
         best = {}
         for _, i in rough:
             kind, id_, name, _n = self.entries[i]
-            s = support_in(name, texts)
-            if s >= 0.6 and s > best.get((kind, id_), 0):
-                best[kind, id_] = s
+            if (kind, id_) not in best and support_in(name, texts, kind == "performer") >= 0.6:
+                s = self.support(kind, id_, texts)
+                if s >= 0.6:
+                    best[kind, id_] = s
         out = []
         for kind in ("studio", "performer"):
             out += sorted(((s, k, i) for (k, i), s in best.items() if k == kind), key=lambda x: (-x[0], x[2]))[:most]
@@ -348,6 +455,11 @@ def name_texts(path, title, roots):
     return {"folder": clean(" / ".join(parts[:-1][-3:])), "file": clean(stem), "title": "" if title == clean(stem) else title}
 
 
+def texts_key(texts):
+    """Tells whether a scene still has the names the local model was asked about."""
+    return hashlib.sha256(json.dumps([texts["folder"], texts["file"], texts["title"]]).encode()).hexdigest()[:16]
+
+
 ALIKE = 0.9                        # from here on a spelling is suggested: 94 percent right in tests/eval_models.py, 90 at 0.8
 SPELLING = "spelling"
 
@@ -362,7 +474,7 @@ def spelled_like(texts, names, cache=None):
     out = []
     for s, kind, i in sorted(hits, key=lambda h: (-h[0], h[1] != "studio", h[2])):
         rival = any(k == kind and j != i and abs(s - r) < 0.05 for r, k, j in hits)
-        where, text = max(texts, key=lambda wt: max(support(n, wt[1]) for n in names.spellings[kind, i]))
+        where, text = max(texts, key=lambda wt: names.support(kind, i, [wt[1]]))
         what = {"folder": "folder", "file": "file name", "title": "title"}[where]
         out.append({"kind": kind, "id": i, "confidence": 0.5 if rival else 0.75, "source": SPELLING,
                     "reason": f'{what} "{text}" is spelled much like the {kind} name' + ("; another one is as close" if rival else "")})
@@ -476,7 +588,7 @@ def check_options(raw, library):
     for k, allowed in CHOICES.items():
         if o[k] not in allowed:
             raise PlanError(f"{k} must be one of: {', '.join(allowed)}")
-    for k in ("nest_parents", "include_gallery_folders", "keep_placed"):
+    for k in ("nest_parents", "include_gallery_folders", "keep_placed", "ask_model", "model_places"):
         o[k] = bool(o[k])
     if o["reserve_bytes"] is not None:
         try:
@@ -573,16 +685,83 @@ def _same_content(a, b):
     return None
 
 
+PICKS = ("folder", "studio", "performer", "new_studio", "new_performer")
+WHERE = {"file": "the file name", "title": "the title", "folder": "the folder name"}
+
+
+def _list(names):
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def _model_place(code, sure, others, performers, multi):
+    """The suggestion a scene under Needs review is placed by, out of those the local model is sure of, or None. Not if the rules
+    (or another tool) read another name as clearly: then it is really uncertain."""
+    rivals = {(s["kind"], s["id"]) for s in others if s["confidence"] >= 0.7}
+    of = lambda kind: [s for s in sure if s["kind"] == kind]
+    pick = None
+    if of("studio"):
+        pick = of("studio")[0] if len(of("studio")) == 1 else None
+    elif code == "no_match" and of("performer"):
+        ps = sorted(of("performer"), key=lambda s: performers[s["id"]]["name"].casefold())
+        if len(ps) == 1 or multi == "first":
+            pick = ps[0]
+        elif multi == "favorite":
+            pick = next((s for s in ps if performers[s["id"]].get("favorite")), None)
+    if not pick or any(k == "studio" and (k, i) != (pick["kind"], pick["id"]) for k, i in rivals):
+        return None
+    known = {s["id"] for s in of("performer")}
+    return None if pick["kind"] == "performer" and any(k == "performer" and i not in known for k, i in rivals) else pick
+
+
+def _model_note(answer, row, place, where, before, rejected, details):
+    """What the local model did for a scene, for the list: {"result", "say", "rejected", "where"}."""
+    mine = [s for s in row["suggestions"] if s["source"] == MODEL]
+    had = f"the rules only had a guess ({before[0]['name']}, {round(before[0]['confidence'] * 100)}%)" if before else "the rules found nothing"
+    if place:
+        agreed = any((s["kind"], s["id"]) == (place["kind"], place["id"]) for s in before)
+        say = f'Placed by the local model: {place["kind"]} "{place["name"]}", read in {where}. ' \
+            + ("The rules had the same guess, which would have waited for you." if agreed else f"Without it: Needs review; {had}.")
+        result = "placed"
+    elif row["basis"] in ("studio", "performer"):
+        if not details and not mine:
+            return None
+        say, result = "Placed by what Stash knows.", "details"
+        if mine:
+            say += f' The local model also read the studio "{mine[0]["name"]}"; pick it to use that folder instead.'
+    elif mine:
+        say, result = f"The local model suggests {_list([s['name'] for s in mine])}, but isn't sure enough to place it.", "suggested"
+    elif answer:
+        say, result = "The local model recognised no studio or performer in this scene's names.", "unknown"
+    else:
+        return None
+    if details:
+        say += f" The local model found {_list([d['name'] for d in details])} in the names; the scene has no performers in Stash."
+    if rejected:
+        say += f" It turned down {_list([s['name'] for s in rejected])}."
+    return {"result": result, "say": say, "rejected": rejected, "where": where}
+
+
+def model_counts(rows):
+    """What the local model did for the rows of a plan, and who placed those that are to move."""
+    notes = [r["model"] for r in rows if r.get("model")]
+    c = {k: sum(n["result"] == k for n in notes) for k in ("placed", "suggested", "unknown")}
+    going = [r for r in rows if r["status"] == "move"]
+    c.update(rejected=sum(len(n["rejected"]) for n in notes), details=sum(bool(r.get("details")) for r in rows),
+             move=len(going), move_model=sum(r["basis"] == "model" for r in going), review=sum(r["status"] == "review" for r in rows))
+    return c
+
+
 def build_plan(library, options, disk, volumes, decisions=None, selected=None, suggestions=None, placed=None,
-               progress=None):
+               progress=None, answers=None):
     """Plan moves. With selected (scene ids), only those move and everything else counts as staying put.
 
     decisions: {scene_id: {"action": "exclude", "studio": id, "performer": id, "folder": "rel/path", "stem": "name",
     "new_studio": name, "new_performer": name, "accept": true, "assign": true, "create": true, "title": "..."}}. suggestions: {scene_id: [suggestion]} from outside, already normalized.
-    placed: {scene_id: folder} from earlier runs.
+    placed: {scene_id: folder} from earlier runs. answers: {scene_id: {"key": texts_key, "rejected": [[kind, id]]}}, what the local
+    model was asked and which guesses it turned down. Its suggestions marked "sure" place a scene if the scene's names back them.
     """
     o = check_options(options, library)
-    decisions, suggestions, placed = decisions or {}, suggestions or {}, placed or {}
+    decisions, suggestions, placed, answers = decisions or {}, suggestions or {}, placed or {}, answers or {}
     selected = None if selected is None else {str(s) for s in selected}
     root, roots = o["dest_root"], [norm_path(s["path"]) for s in library["stashes"]]
     studios, performers = library["studios"], library["performers"]
@@ -721,10 +900,18 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
         if not dec and o["keep_placed"] and placed.get(sid) and all(is_under(d, placed[sid]) for d in dirs):
             in_place += 1
             continue
-        sugg = []
-        if not dec and basis is None:
-            first = scoped[0]["path"]
-            sugg = [dict(s) for s in suggestions.get(sid, [])]
+        chosen = any(dec.get(k) for k in PICKS)
+        first = scoped[0]["path"]
+        texts = name_texts(first, scene.get("title"), roots)
+        answer = answers.get(sid)
+        answer = answer if answer and answer.get("key") == texts_key(texts) else None     # renamed since: what it said is about other names
+        said = [dict(s) for s in suggestions.get(sid, []) if s["source"] == MODEL]
+        if said:
+            all_names = all_names or Names(library)
+        sure = [s for s in said if s.get("sure") and all_names.backed(s["kind"], s["id"], texts)]
+        sugg, before, rejected, place = [], [], [], None
+        if not chosen and basis is None:
+            others = [dict(s) for s in suggestions.get(sid, []) if s["source"] != MODEL]
             own = [s for s in suggest([f["path"] for f in files], root_of(first, roots), index, match_cache)
                    if code != "multi_performer" or s["kind"] == "studio" or s["id"] in scene["performer_ids"]]
             if code == "multi_performer":
@@ -735,7 +922,7 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
             if not any(s["confidence"] >= 0.7 and s["source"] == "names" for s in own):
                 all_names = all_names or Names(library)
                 have = {(s["kind"], s["id"]): s for s in own}
-                for s in spelled_like(name_texts(first, scene.get("title"), roots), all_names, alike_cache):
+                for s in spelled_like(texts, all_names, alike_cache):
                     table = studios if s["kind"] == "studio" else performers
                     if s["kind"] == "performer" and scene.get("performer_ids") and s["id"] not in scene["performer_ids"]:
                         continue
@@ -743,25 +930,48 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
                     if old and old["confidence"] >= s["confidence"]:
                         continue
                     own = [x for x in own if x is not old] + [{**s, "name": table[s["id"]]["name"]}]
-            taken = {(s["kind"], s["id"]) for s in sugg}
-            sugg += [s for s in own if (s["kind"], s["id"]) not in taken]
-            for s in sugg:
+            no = {tuple(x) for x in (answer or {}).get("rejected") or ()} - {(s["kind"], s["id"]) for s in said}
+            rejected = [s for s in own if (s["kind"], s["id"]) in no and s["source"] in ("names", SPELLING)]
+            own = [s for s in own if s not in rejected]
+            before = sorted((s for s in own if s["source"] in ("names", SPELLING)), key=lambda s: -s["confidence"])
+            if o["model_places"] and code in ("no_match", "multi_performer"):
+                place = _model_place(code, sure, own + others, performers, o["multi_performer"])
+            taken = {(s["kind"], s["id"]) for s in said + others}
+            sugg = said + others + [s for s in own if (s["kind"], s["id"]) not in taken]
+            for s in sugg + rejected:
                 s["folder"] = folder_for(s["kind"], s["id"])
             sugg = sorted((s for s in sugg if s["folder"]), key=lambda s: -s["confidence"])[:6]
+            rejected = [s for s in rejected if s["folder"]]
+            if place and not place.get("folder"):
+                place = None
+            if place:
+                rel, basis, basis_id, code = place["folder"], "model", f'{place["kind"]}:{place["id"]}', None
+                reason = f'Local model: {place["kind"]} "{place["name"]}" ({place["reason"]})'
             # Already where a good suggestion would put it: nothing to propose.
-            if any(s["confidence"] >= 0.5 and s["source"] not in ("local model", SPELLING) and all(is_under(d, os.path.join(root, s["folder"])) for d in dirs) for s in sugg):
+            elif any(s["confidence"] >= 0.5 and s["source"] not in (MODEL, SPELLING) and all(is_under(d, os.path.join(root, s["folder"])) for d in dirs) for s in sugg):
                 in_place += 1
                 continue
             if code == "no_match" and o["unsorted"] and not sugg:
                 rel, basis, reason, code = folders.path(root, [o["unsorted"]]), "unsorted", \
                     "No studio or performer; to the unsorted folder", None
+        elif basis == "performer" and not chosen:       # a studio would go before the performer, so this is a choice to offer
+            sugg = [s for s in sure if s["kind"] == "studio"]
+            for s in sugg:
+                s["folder"] = folder_for(s["kind"], s["id"])
+            sugg = [s for s in sugg if s["folder"] and s["folder"] != rel]
+        # Performers to save on a scene that has none, besides what it is placed by.
+        details = [s for s in sure if s["kind"] == "performer" and f'performer:{s["id"]}' != basis_id] \
+            if basis in ("studio", "model") and not chosen and not [p for p in scene.get("performer_ids") or [] if p in performers] else []
 
         row = {"id": sid, "title": scene.get("title") or "", "status": "move", "basis": basis, "basis_id": basis_id,
                "reason": reason, "codes": [code] if code else [], "notes": [], "suggestions": sugg,
-               "dest_folder": rel, "assign": bool(dec.get("assign")) and basis == "suggestion" and not str(basis_id).startswith("new_"),
+               "dest_folder": rel, "assign": bool(dec.get("assign")) and basis in ("suggestion", "model") and not str(basis_id).startswith("new_"),
+               "details": details, "save_details": [s["id"] for s in details] if dec.get("assign") and dec.get("details") is not False else [],
                "create": bool(dec.get("create")) and basis == "suggestion" and str(basis_id).startswith("new_"),
                "set_title": str(dec.get("title") or "").strip()[:200] if not scene.get("title") else "",
-               "manual": basis in ("override", "suggestion"), "files": [], "duplicates": []}
+               "manual": basis in ("override", "suggestion", "model"), "files": [], "duplicates": []}
+        where = WHERE.get(all_names.backed(place["kind"], place["id"], texts), "the names") if place else ""
+        row["model"] = None if chosen else _model_note(answer, row, place, where, before, rejected, details)
         dest = os.path.join(root, *rel.split("/")) if rel else None
         for f in files:
             row["files"].append({"id": str(f["id"]), "old": f["path"], "new": None, "size": int(f.get("size") or 0),

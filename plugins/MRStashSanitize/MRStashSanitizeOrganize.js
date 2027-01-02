@@ -46,6 +46,10 @@
     const decided = d => !!d && (KINDS.some(k => d[k]) || d.folder || d.accept || d.stem);
     const isNew = k => k.startsWith("new_");
     const kindText = k => (isNew(k) ? `new ${k.slice(4)}, not in Stash yet` : k);
+    const picked = d => !!d && (KINDS.some(k => d[k]) || !!d.folder);
+    const byModel = r => r.basis === "model";
+    // The local model had a hand in this row: placed it, suggested something, found performers or turned a guess down.
+    const touched = r => !!r.model && (["placed", "suggested", "details"].includes(r.model.result) || r.model.rejected.length > 0);
     const same = (d, x) => !!d && (x.kind === "folder" ? d.folder === x.id : d[x.kind] === x.id);
     const store = {
       load: id => { try { return JSON.parse(localStorage.getItem("mrs-organize") || "{}")[id] || {}; } catch (_) { return {}; } },
@@ -55,9 +59,15 @@
     // Where a row would go, with the user's decision taken into account.
     function destOf(row, dec) {
       if (dec && dec.folder) return dec.folder;
-      const s = dec && (row.suggestions || []).find(x => same(dec, x));
+      const s = dec && [...(row.suggestions || []), ...((row.model && row.model.rejected) || [])].find(x => same(dec, x));
       if (s) return s.folder;
       return (dec && dec.to) || row.dest_folder;
+    }
+
+    // The title suggested along with what the row goes by: the user's pick, or the local model's.
+    function titleOf(row, dec) {
+      const s = row.suggestions.find(x => x.title && (picked(dec) ? same(dec, x) : byModel(row) && row.basis_id === `${x.kind}:${x.id}`));
+      return s && s.title;
     }
 
     function Check({ on, half, onClick, label }) {
@@ -125,6 +135,8 @@
             ce("p", { className: "og-rule" }, "One folder per studio; scenes without a studio go to their performer's folder. Scenes with neither stay where they are until you decide."),
             pick("multi_performer", "No studio, several performers", [["review", "Ask me"], ["first", "First in the alphabet"], ["favorite", "My favorite, else ask me"]]),
             pick("filenames", "File names", [["keep", "Keep as they are"], ["clean", "Clean: valid on Windows and network drives"]]),
+            tick("ask_model", "Make plan also asks the local model, when one is connected"),
+            tick("model_places", "Let the local model place scenes it is sure of (off: it only suggests)"),
             pick("collision", "Name already taken", [["review", "Ask me"], ["suffix", "Add (2), unless it looks like a duplicate"]]),
             tick("nest_parents", "Put studios inside their parent studio's folder"),
             ce("details", { className: "og-more" }, ce("summary", null, "More options"),
@@ -155,29 +167,41 @@
       const own = dec && (dec.folder || KINDS.some(k => dec[k]));
       const target = own ? `${root}/${dest}/${basename(f.new || f.old)}` : f.new;
       const soft = row.codes.some(c => ["collision", "gallery_folder", "image_set", "outside_scope"].includes(c));
+      const details = row.details || [], no = (row.model && row.model.rejected) || [];
+      const shown = [byModel(row) && row.basis_id, ...details.map(s => `${s.kind}:${s.id}`)], chips = row.suggestions.filter(s => !shown.includes(`${s.kind}:${s.id}`));
+      const chip = (s, rejected) => {
+        const mine = same(dec, s);
+        return ce("button", { key: s.kind + s.id, className: `og-chip ${mine ? "og-chip-on" : ""} ${rejected ? "og-chip-no" : ""}`, title: `${s.reason} (from ${s.source})`,
+          "aria-pressed": !!mine,
+          onClick: () => decide(mine ? null : { [s.kind]: s.id }) },
+          mine && ce(lib.IconCheck), ` ${s.name} `, s.source === LOCAL && ce("span", { className: "og-badge og-ai" }, "local model"),
+          ce("small", null, rejected ? ` ${kindText(s.kind)}, turned down by the local model. Use it anyway` : ` ${kindText(s.kind)}, ${Math.round(s.confidence * 100)}%: ${s.reason}` + (s.title ? `. Title: ${s.title}` : "")));
+      };
       return ce("div", { className: `ss-row og-row ${on ? "ss-row-selected" : ""} ${out ? "og-out" : ""}`, "data-scene": row.id },
         ce("div", { className: "ss-row-check" }, canPick && ce(Check, { on, onClick: toggle, label: `Scene ${row.id}` })),
         ce("div", { className: "ss-row-body" },
           ce("div", { className: "ss-scene-title" }, ce("span", { className: "ss-scene-id" }, `#${row.id}`), " ", row.title || basename(f.old),
-            ce("span", { className: "og-size" }, size(rowSize(row))), row.files.some(x => x.copy) && ce("span", { className: "og-badge" }, "other drive")),
+            ce("span", { className: "og-size" }, size(rowSize(row))), row.files.some(x => x.copy) && ce("span", { className: "og-badge" }, "other drive"),
+            byModel(row) && !picked(dec) && !out && ce("span", { className: "og-badge og-ai og-placed" }, "placed by local model")),
           row.files.map((x, i) => ce("div", { key: x.old, className: "og-paths" },
             ce("code", { className: "og-old" }, x.old),
             (i === 0 ? target : x.new) && !out && ce("code", { className: "og-new" }, "→ " + (x.new === x.old && !own ? "stays" : i === 0 ? target : x.new)),
             x.sidecars.length > 0 && ce("div", { className: "og-note" }, "With it: " + x.sidecars.map(s => basename(s.old)).join(", ")),
             x.left.map(l => ce("div", { key: l.path, className: "og-note" }, `Stays: ${basename(l.path)} (${l.reason})`)))),
-          ce("div", { className: "og-reason" }, out ? "Left out by you" : row.reason),
+          ce("div", { className: "og-reason" }, out ? "Left out by you" : picked(dec) ? "Picked by you" : row.reason),
+          !out && row.model && ce("div", { className: "og-note og-model-say" }, row.model.say),
           row.last_error && ce("div", { className: "ss-row-err" }, "Not moved: " + row.last_error),
           row.notes.map((n, i) => ce("div", { key: i, className: "og-note og-warn" }, n)),
           row.duplicates.map(d => ce("div", { key: d.scene_id + d.path, className: "og-note og-warn" },
             "Possible duplicate of ", ce("a", { href: `/scenes/${d.scene_id}`, target: "_blank", rel: "noreferrer" }, `scene ${d.scene_id}`), `: ${d.match}`)),
-          !out && row.suggestions.length > 0 && ce("div", { className: "og-suggest" }, row.suggestions.map(s => {
-            const mine = same(dec, s);
-            return ce("button", { key: s.kind + s.id, className: `og-chip ${mine ? "og-chip-on" : ""}`, title: `${s.reason} (from ${s.source})`,
-              "aria-pressed": !!mine,
-              onClick: () => decide(mine ? null : { [s.kind]: s.id }) },
-              mine && ce(lib.IconCheck), ` ${s.name} `, s.source === LOCAL && ce("span", { className: "og-badge og-ai" }, "local model"),
-              ce("small", null, ` ${kindText(s.kind)}, ${Math.round(s.confidence * 100)}%: ${s.reason}` + (s.title ? `. Title: ${s.title}` : "")));
-          })),
+          !out && !picked(dec) && details.length > 0 && ce("label", { className: "og-tick og-details" },
+            ce("input", { type: "checkbox", checked: !(dec && dec.details === false), onChange: () => {
+              const { details: off, ...rest } = dec || {}, next = off === false ? rest : { ...rest, details: false };
+              decide(Object.keys(next).length ? next : null);
+            } }),
+            ce("span", null, `Found ${details.length === 1 ? "performer" : "performers"}: ${details.map(s => s.name).join(", ")} `, ce("span", { className: "og-badge og-ai" }, "local model"),
+              ce("small", null, " saved on the scene if you tick that box below"))),
+          !out && chips.length + no.length > 0 && ce("div", { className: "og-suggest" }, chips.map(s => chip(s)), no.map(s => chip(s, true))),
           edit !== null && ce("form", { className: "og-edit", onSubmit: e => { e.preventDefault(); if (edit.trim()) decide({ folder: edit.trim() }); setEdit(null); } },
             ce("span", null, root + "/"),
             ce("input", { className: "ss-search", autoFocus: true, value: edit, "aria-label": "Folder", placeholder: "Folder", onChange: e => setEdit(e.target.value) }),
@@ -245,7 +269,9 @@
         ce("h3", null, check.run ? `Move ${num(check.rows, "scene")} (${size(check.bytes)})?` : check.rows ? "This doesn't fit" : "Nothing to move"),
         check.rows > 0 && ce("p", { className: "og-reason" }, `${num(check.files, "video file")}` + (check.sidecars ? ` and ${num(check.sidecars, "sidecar file")}` : "")
           + `. Folders at the top of the library: ${check.folders.before} now, ${check.folders.after} after, ${check.folders.after_cleanup} once empty ones are removed.`
-          + (check.assign ? ` ${num(check.assign, "scene")} also get${check.assign === 1 ? "s" : ""} the suggested studio or performer.` : "")
+          + (check.assign ? ` ${num(check.assign, "scene")} also get${check.assign === 1 ? "s" : ""} its studio or performer saved.` : "")
+          + (check.details ? ` ${num(check.details, "scene")} without performers get${check.details === 1 ? "s" : ""} those the local model found.` : "")
+          + (check.model ? ` The local model placed ${check.model} of them.` : "")
           + (check.create.length ? ` ${num(check.create.length, "name")} not in Stash yet will be created and set on ${num(check.create_scenes, "scene")}: ${check.create.slice(0, 20).join(", ")}${check.create.length > 20 ? "…" : ""}.` : "")
           + (check.titles ? ` ${num(check.titles, "blank title")} will be filled in.` : "")),
         ce(Drives, { space: check.space }),
@@ -290,7 +316,8 @@
         ce("h3", null, "Suggestions from a local model"),
         ce("p", { className: "og-reason" }, "A model on your own local model server (Ollama, LM Studio, llama.cpp or another with an OpenAI-style API) reads the folder and file names of scenes under Needs review and suggests a studio or performer. "
           + "It gets those names, existing titles and a short list of your studios and performers; no pictures, no videos, no paths. "
-          + "They go only to the address you enter here, which has to be on your own network. There is no fallback to another. Every suggestion needs your OK."),
+          + "They go only to the address you enter here, which has to be on your own network. There is no fallback to another. "
+          + "What it is sure of is placed under To move, marked as its work; the rest waits under Needs review. Nothing moves before you check and press Move."),
         error && ce("div", { className: "ss-error-bar" }, error),
         m && ce(React.Fragment, null,
           ce("label", { className: "og-tick" }, ce("input", { type: "checkbox", className: "og-model-on", checked: m.enabled, disabled: !!busy, onChange: () => save({ enabled: !m.enabled }) }),
@@ -374,6 +401,7 @@
       const [merges, setMerges] = useState([]);
       const [view, setView] = useState("move");
       const [by, setBy] = useState("from");
+      const [who, setWho] = useState("all");        // all | model | rules
       const [search, setSearch] = useState("");
       const [shown, setShown] = useState(GROUPS);
       const [task, setTask] = useState(null);       // {name, job, run} while one runs
@@ -407,7 +435,10 @@
         const kept = store.load(p.plan_id), ids = new Set(p.rows.map(r => r.id));
         setPlan(p);
         setDecisions(Object.fromEntries(Object.entries(kept.decisions || {}).filter(([k]) => ids.has(k))));
-        setSelected(new Set(kept.selected ? kept.selected.filter(i => ids.has(i)) : p.rows.filter(r => r.status === "move").map(r => r.id)));
+        // What came to To move since the choices were kept, because the local model placed it, is chosen like the rest was.
+        const going = p.rows.filter(r => r.status === "move"), known = kept.known && new Set(kept.known), go = new Set(going.map(r => r.id));
+        setSelected(new Set(kept.selected ? [...kept.selected.filter(i => ids.has(i) && (go.has(i) || decided((kept.decisions || {})[i]))),
+          ...going.filter(r => (known ? !known.has(r.id) : byModel(r)) && !(kept.decisions || {})[r.id]).map(r => r.id)] : going.map(r => r.id)));
         setView(v => keep ? v : p.rows.some(r => r.status === "move") ? "move" : p.rows.some(r => r.status === "review") ? "review" : "move");
       }
 
@@ -424,7 +455,7 @@
         return () => { alive.current = false; };
       }, []);
 
-      useEffect(() => { if (plan) store.save(plan.plan_id, { decisions, selected: [...selected] }); }, [plan, decisions, selected]);
+      useEffect(() => { if (plan) store.save(plan.plan_id, { decisions, selected: [...selected], known: plan.rows.filter(r => r.status === "move").map(r => r.id) }); }, [plan, decisions, selected]);
 
       // Follow the running task.
       useEffect(() => {
@@ -478,9 +509,11 @@
 
       const prepare = ids => guard("Checking names and space…", async () => {
         const list = [...(ids || selected)], dec = {};
-        for (const id of list) if (decisions[id]) {
-          const d = decisions[id], row = plan.rows.find(r => r.id === id), s = row && row.suggestions.find(x => x.title && same(d, x));
-          dec[id] = { ...d, assign: assign && !!(d.studio || d.performer), create: create && !!(d.new_studio || d.new_performer), title: titles && s ? s.title : "" };
+        const byId = new Map(plan.rows.map(r => [r.id, r]));
+        for (const id of list) {
+          const d = decisions[id] || {}, row = byId.get(id), auto = !!row && !picked(d) && (byModel(row) || (row.details || []).length > 0);
+          if (!decisions[id] && !auto) continue;
+          dec[id] = { ...d, assign: assign && (auto || !!(d.studio || d.performer)), create: create && !!(d.new_studio || d.new_performer), title: (titles && row && titleOf(row, d)) || "" };
         }
         setCheck(await op("organize_prepare", { plan_id: plan.plan_id, selected: JSON.stringify(list), decisions: JSON.stringify(dec) }));
       });
@@ -504,7 +537,7 @@
         for (const [id, d] of Object.entries(changes)) {
           const row = plan.rows.find(r => r.id === id);
           if (d) dec[id] = d; else delete dec[id];
-          if (d ? decided(d) : row && row.status === "move") sel.add(id); else sel.delete(id);
+          if (decided(d) || (row && row.status === "move" && !(d && d.action))) sel.add(id); else sel.delete(id);
         }
         setDecisions(dec); setSelected(sel);
       }
@@ -514,21 +547,21 @@
       const groups = useMemo(() => {
         const q = search.trim().toLowerCase(), map = new Map();
         for (const r of rows) {
-          if (r.status !== view) continue;
-          if (q && !(r.title + " " + r.files.map(f => f.old + " " + (f.new || "")).join(" ") + " " + r.reason).toLowerCase().includes(q)) continue;
+          if (r.status !== view || (who !== "all" && touched(r) !== (who === "model"))) continue;
+          if (q && !(r.title + " " + r.files.map(f => f.old + " " + (f.new || "")).join(" ") + " " + r.reason + " " + ((r.model && r.model.say) || "")).toLowerCase().includes(q)) continue;
           const to = destOf(r, decisions[r.id]);
           const k = by === "from" ? dirname(r.files[0].old) : to ? `${plan.options.dest_root}/${to}` : "No destination yet";
           if (!map.has(k)) map.set(k, []);
           map.get(k).push(r);
         }
         return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true, sensitivity: "base" }));
-      }, [plan, view, by, search, by === "to" ? decisions : null]);
+      }, [plan, view, by, who, search, by === "to" ? decisions : null]);
       const selBytes = rows.reduce((s, r) => s + (selected.has(r.id) ? rowSize(r) : 0), 0);
       const runs = (info && info.runs) || [], last = runs[runs.length - 1];
       const undoable = [...runs].reverse().find(r => r.undoable), resumable = last && !last.finished && !last.undone ? last : null;
       const working = !!task || !!busy;
       const taken = Object.entries(decisions), hasNew = taken.some(([, d]) => d.new_studio || d.new_performer);
-      const hasTitle = taken.some(([id, d]) => { const r = rows.find(x => x.id === id); return r && r.suggestions.some(x => x.title && same(d, x)); });
+      const hasTitle = rows.some(r => (decisions[r.id] || byModel(r)) && titleOf(r, decisions[r.id]));
       const modelOn = !!(model || (info && info.model) || {}).enabled;
 
       const body = task
@@ -537,7 +570,7 @@
             ce("div", { className: "ss-progress-track" }, ce("div", { className: "ss-progress-fill", style: { width: `${(status && status.progress) || 1}%` } })),
             status && status.total !== undefined && ce("div", { className: "ft-muted" }, `${status.done + status.failed + status.skipped} of ${status.total} scenes, ${status.failed} failed`
               + (status.bytes_total ? `, ${size(status.bytes_done)} of ${size(status.bytes_total)} copied` : "")),
-            (!status || status.task !== "plan") && /Apply|Undo|Local Model|Similar|^$/.test(task.name) && ce("button", { className: "ss-btn ss-btn-secondary og-stop", onClick: () => op("organize_cancel").catch(e => setError(e.message)) }, /Local Model|Similar/.test(task.name) || (status && /model|groups/.test(status.task)) ? "Stop" : "Stop after this file"),
+            (!status || status.task !== "plan") && (/Apply|Undo|Local Model|Similar|^$/.test(task.name) || (status && status.task === "model")) && ce("button", { className: "ss-btn ss-btn-secondary og-stop", onClick: () => op("organize_cancel").catch(e => setError(e.message)) }, /Local Model|Similar/.test(task.name) || (status && /model|groups/.test(status.task)) ? "Stop" : "Stop after this file"),
             ce("p", { className: "ft-muted" }, "You can close this window; the task goes on in Stash."))
         : check ? ce(CheckSheet, { check, backup, onBack: () => setCheck(null),
             onFit: () => { const s = new Set(check.space.fitting); setSelected(s); prepare(s); },
@@ -564,13 +597,19 @@
               : !error && ce("div", { className: "ft-muted og-sheet" }, ce(lib.IconSpinner), " Loading…"),
             info && ce("div", { className: "og-model-entry" },
               ce("button", { className: "ss-btn ss-btn-secondary og-model-open", disabled: working, onClick: () => setSheet("model") }, modelOn ? "Local model…" : "Connect a local model…"),
-              ce("span", { className: "ft-muted" }, modelOn ? (plan ? "On. Ask it under Needs review." : "On. Make a plan, then ask it under Needs review.")
-                : "Optional. It suggests a studio or performer for scenes that the rules can't place.")),
+              ce("span", { className: "ft-muted" }, modelOn ? (opts && opts.ask_model === false ? "On. Ask it under Needs review." : "On. Make plan asks it too.")
+                : "Optional. It finds the studio or performers of scenes that the rules can't place.")),
             plan && ce(React.Fragment, null,
               ce("div", { className: "og-summary" },
                 ce("span", null, ce("strong", null, num(plan.counts.in_place, "scene")), " already in place"),
                 ce("span", null, "Top folders: ", ce("strong", null, plan.folders.before), " now, ", ce("strong", null, plan.folders.after_cleanup), " after moving and removing empty ones"),
                 ce("span", { className: "ft-muted" }, `Plan from ${new Date(plan.generated_at * 1000).toLocaleString()}`)),
+              plan.model && ce("div", { className: `og-model-note ${plan.model.state === "error" ? "og-model-bad" : ""}` },
+                ce("span", { className: "og-badge og-ai" }, "local model"), " ", plan.model.message, " ",
+                plan.model.share !== "none" && ce("button", { className: "og-link og-only", onClick: () => {
+                  setWho(who === "model" ? "all" : "model");
+                  if (who !== "model" && !rows.some(r => r.status === view && touched(r))) setView((rows.find(touched) || { status: view }).status);
+                } }, who === "model" ? "Show all" : "Show only its work")),
               plan.warnings.map((w, i) => ce("div", { key: i, className: "og-note og-warn" }, w)),
               ce(Drives, { space: plan.space }),
               ce("div", { className: "ss-toolbar" },
@@ -578,16 +617,18 @@
                   ce("button", { key: k, className: `ss-filter-btn ${view === k ? "ss-filter-active" : ""}`, onClick: () => { setView(k); setShown(GROUPS); } }, `${l} (${count(k)})`))),
                 ce("select", { className: "ss-search og-by", "aria-label": "Group by", value: by, onChange: e => setBy(e.target.value) },
                   ce("option", { value: "from" }, "By current folder"), ce("option", { value: "to" }, "By destination")),
+                plan.model && plan.model.share !== "none" && ce("select", { className: "ss-search og-who", "aria-label": "Made by", value: who, onChange: e => setWho(e.target.value) },
+                  ce("option", { value: "all" }, "By anyone"), ce("option", { value: "model" }, "Local model's work"), ce("option", { value: "rules" }, "Rules only")),
                 ce("input", { className: "ss-search", type: "text", placeholder: "Search…", value: search, onChange: e => setSearch(e.target.value) })),
               view === "review" && modelOn && ce("div", { className: "og-model-bar" },
                 count("review") > 0 && ce("button", { className: "ss-btn ss-btn-secondary", disabled: working, title: "Your local model server reads the folder and file names of these scenes. Changes nothing.",
-                  onClick: () => askModel("Organize: Suggest With Local Model") }, "Suggest with local model"),
+                  onClick: () => askModel("Organize: Suggest With Local Model") }, "Ask the local model"),
                 count("review") > 0 && ce("button", { className: "ss-btn ss-btn-secondary", disabled: working, title: "Looks for badly named folders that belong to one studio. Changes nothing.",
                   onClick: () => askModel("Organize: Find Similar Folders") }, "Find similar folders"),
                 merges.length > 0 && ce("button", { className: "og-link", onClick: () => setSheet("groups") }, `${num(merges.length, "group")} of similar folders`)),
               ce("div", { className: "og-list" },
                 groups.length === 0 && ce("div", { className: "ss-empty-list" }, rows.length ? "Nothing here." : "✓ Everything is in place."),
-                groups.slice(0, shown).map(([name, list]) => ce(Group, { key: view + by + name, name, rows: list, root: plan.options.dest_root, decisions, selected, decide, startOpen: groups.length <= 8,
+                groups.slice(0, shown).map(([name, list]) => ce(Group, { key: view + by + who + name, name, rows: list, root: plan.options.dest_root, decisions, selected, decide, startOpen: groups.length <= 8,
                   toggle: id => setSelected(s => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; }),
                   setMany: (ids, on) => setSelected(s => { const n = new Set(s); ids.forEach(i => (on ? n.add(i) : n.delete(i))); return n; }) })),
                 groups.length > shown && ce("button", { className: "og-link og-showmore", onClick: () => setShown(shown + GROUPS) }, `Show more folders (${groups.length - shown} left)`))),
@@ -595,10 +636,10 @@
               ce("button", { className: "ss-btn ss-btn-primary og-check", disabled: working || !selected.size, onClick: () => prepare() },
                 busy ? ce(lib.IconSpinner) : ce(lib.IconCheck), ` ${busy || `Check ${num(selected.size, "scene")} (${size(selBytes)})…`}`),
               ce("label", { className: "og-tick", title: "Off: the files move, the scenes themselves don't change." },
-                ce("input", { type: "checkbox", checked: assign, onChange: () => setAssign(!assign) }), ce("span", null, "Also set accepted studios and performers on the scenes")),
+                ce("input", { type: "checkbox", checked: assign, onChange: () => setAssign(!assign) }), ce("span", null, "Also save studios and performers on the scenes: those you accepted and those the local model found")),
               hasNew && ce("label", { className: "og-tick og-create", title: "Off: the files go to a folder with that name; Stash gets no new studio or performer." },
                 ce("input", { type: "checkbox", checked: create, onChange: () => setCreate(!create) }), ce("span", null, "Also create new studios and performers in Stash")),
-              hasTitle && ce("label", { className: "og-tick og-titles", title: "Only for scenes without a title, from the local model's suggestion you accepted." },
+              hasTitle && ce("label", { className: "og-tick og-titles", title: "Only for scenes without a title, from what the local model read." },
                 ce("input", { type: "checkbox", checked: titles, onChange: () => setTitles(!titles) }), ce("span", null, "Also fill in blank titles"))));
 
       return ce("div", {

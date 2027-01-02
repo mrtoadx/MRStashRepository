@@ -39,7 +39,8 @@ If you use MRStashColdStorage, organize first and then preview it there.
 - A scene already in its folder, or anywhere below it, stays. A second plan right after a run is empty.
 - A folder that differs only by case, accents, spaces or punctuation is reused instead of making a near duplicate.
 - Folder names are made safe for Linux, Windows and SMB. Two performers with the same name are told apart by their disambiguation.
-- Scenes without a studio or performer get suggestions from studio and performer names and aliases found in their folder and file names: whole words only, longest first, short and ordinary names only when they are the entire folder name. If no whole name is found, a name that is misspelled, run together or cut short (`rdbarnflms`, `zoe_miler`) is suggested too, when at least 90 percent of the spelling matches; if two names come that close, both are shown at 50 percent. A suggestion is never applied by itself. Saving it on the scene is a separate tick box.
+- A performer isn't matched by a first name when another last name follows: a performer called just *Jessica*, or with that alias, isn't suggested for `Jessica Jones - Beach`. Two full names count as alike only if first and last name both are.
+- Scenes without a studio or performer get suggestions from studio and performer names and aliases found in their folder and file names: whole words only, longest first, short and ordinary names only when they are the entire folder name. If no whole name is found, a name that is misspelled, run together or cut short (`rdbarnflms`, `zoe_miler`) is suggested too, when at least 90 percent of the spelling matches; if two names come that close, both are shown at 50 percent. The rules never apply a suggestion by themselves; a connected local model can confirm one (below). Saving it on the scene is a separate tick box.
 - A name that is taken is never overwritten. You get a free name to accept, and a note if the two look like duplicates (same fingerprint).
 
 ### What moves and what doesn't
@@ -68,12 +69,12 @@ State is kept in `<Stash config folder>/mrstash-sanitize/` (journals in `runs/`)
 
 ### Suggestions from a local model
 
-Off until you turn it on. A model on a server of your own reads the names of scenes the rules can't place (*Needs review*, and neither a whole name nor a similar spelling found) and suggests one. Any server with an OpenAI-style API works: Ollama, LM Studio, llama.cpp's `llama-server` and others (`GET /v1/models`, `POST /v1/chat/completions` with streaming).
+Off until you turn it on. A model on a server of your own reads the names of scenes that the rules can't place and decides the doubtful matches. **Make plan** asks it too, after the rules' plan is saved, for at most ten minutes. Any server with an OpenAI-style API works: Ollama, LM Studio, llama.cpp's `llama-server` and others (`GET /v1/models`, `POST /v1/chat/completions` with streaming).
 
 **What is sent, and where**
 
-- The folder names below the library folder (the last three), the file name, an existing title, and a few of your studios and performers that look alike, picked by code. No pictures, videos, full paths or scene ids.
-- Only to the address you enter, and only if it is on this machine or your local network. The plugin follows no redirect, uses no proxy and has no other server to fall back to. If yours can't be used you get the reason, and the rules work as before.
+- The folder names below the library folder (the last three), the file name, an existing title, the rules' own guesses, and a few of your studios and performers that look alike, picked by code. No pictures, videos, full paths or scene ids.
+- Only to the address you enter, and only if it is on this machine or your local network. The plugin follows no redirect, uses no proxy and has no other server to fall back to. If yours can't be used, the plan is made by the rules alone and says why.
 - Models whose name ends in `-cloud` or `:cloud` (Ollama's way to run a model on the internet) aren't listed or used.
 - The plugin can't see what the server does with a request. See *Does the server keep it local?* below.
 
@@ -128,13 +129,24 @@ A server on your network can still pass requests on to the internet. It may decl
 
 **Use**
 
-- **Suggest with local model** asks about ten scenes at a time. You can close the window or press **Stop**; started again, it goes on with the rest. It waits up to ten minutes for a server that is busy or starting up (status 429, 502, 503 or 504; it follows `Retry-After`). Stash runs one task at a time, so scans wait meanwhile.
-- Suggestions are labelled *local model* and nothing is preselected. Accept one, or one for the whole folder. Then **Check** and **Move** as usual.
+- **What it is asked about**: every scene under *Needs review* without a studio and performer (or with several performers), and scenes that only lack a studio or only lack performers, if a name in Stash is in sight in their file name, folder or title. Scenes that are already in place aren't asked about.
+- **What it does with them**
+  - Sure, and the name really stands in the scene's names: the scene goes to **To move**, marked *placed by local model*. Turn this off with *Let the local model place scenes it is sure of*; then it only suggests.
+  - Not sure, a name that isn't in Stash, or the rules read another name just as clearly: it stays under *Needs review* with its suggestion.
+  - A guess of the rules that it judges wrong is turned down. It stays visible on the scene, and you can use it anyway.
+  - A scene without performers gets the ones found in its names, also when its studio places it. A scene with a performer but no studio gets a studio to pick. Tick *Also save studios and performers on the scenes* to have them saved in Stash when the files move; a tick box on each scene leaves its performers out. Undo takes them off again.
+- **Ask the local model** under *Needs review* goes on without the time limit, about ten scenes at a time. You can close the window or press **Stop**; started again, it goes on with the rest. It waits up to ten minutes for a server that is busy or starting up (status 429, 502, 503 or 504; it follows `Retry-After`). Stash runs one task at a time, so scans wait meanwhile.
+- Like the rest of *To move*, what it placed is selected at first. Nothing moves before **Check** and **Move**.
+
+**What it did** is at the top of the plan: whether it made all, part or none of it, how many scenes it placed, suggested for and couldn't tell, and how many guesses it turned down. If it did nothing, the reason is there: off, not asked, not reachable (with the error), stopped, or nothing to do. Each scene says what came from it, where it read the name, and what would have happened without it. *Show only its work* filters the list.
+
+**Other buttons**
+
 - **Find similar folders** proposes badly named folders that belong to one studio (`bluekite_07`, `Blue.Kite-3`). Nothing is ticked. Ticked folders become decisions for their scenes.
 - *Not in Stash yet* marks a new name. Accepted, it's only a folder. Creating the studio or performer and setting it on the scenes is a tick box of its own, and so is filling in blank titles. Undo takes both off the scenes again, but leaves the created studio or performer in Stash.
 - **Remove all its answers** deletes its suggestions and the stored answers.
 
-**What is believed.** The model never gives a path and never moves anything. An answer counts only for a scene that was sent. An existing name needs support in the scene's own names, and initials or loose matches get at most 55 percent. A new name must stand in the text letter for letter and may not be an ordinary word or one of your tags. Where most scenes of a folder agree they get one answer; where they contradict each other, only names that stand in the file's own name remain. File names are data: orders in them are ignored, and if a model obeyed one, these checks still apply.
+**What is believed.** The model never gives a path and never moves anything. An answer counts only for a scene that was sent. An existing name needs support in the scene's own names, and initials or loose matches get at most 55 percent. To place a scene, the model has to be at least 80 percent sure of a studio or performer in Stash, and that name has to be there as a whole, or misspelled by no more than 10 percent, by code's own count. So a name that the model makes up, or a first name with another last name, places nothing. A new name must stand in the text letter for letter and may not be an ordinary word or one of your tags. Where most scenes of a folder agree they get one answer; where they contradict each other, only names that stand in the file's own name remain. File names are data: orders in them are ignored, and if a model obeyed one, these checks still apply.
 
 **Is it worth it?** `tests/eval_models.py` has 73 made-up scenes with bad names, 53 of them with a name to find. No model was needed for most:
 
@@ -145,7 +157,9 @@ A server on your network can still pass requests on to the internet. It may decl
 
 Both wrong ones are file names that contain an order with a studio's full name in it. With 2,900 made-up names instead of 43 (`tests/eval_spelling.py`), 276 of 277 confident spelling suggestions were right, and 381 plain file names got none.
 
-36 scenes are left for a model, 16 of them with a name to find: initials, names Stash doesn't have yet, and spellings further off. A looser spelling rule doesn't help there (from 80 percent: 3 right, 4 wrong). Two models on a GPU PC, asked about those 36:
+Since 1.7.0 a model is asked about all of them. The figures below are older: up to 1.6.3 it only got the 36 scenes the rules found nothing for, with a shorter prompt. They haven't been measured again.
+
+Of those 36, 16 have a name to find: initials, names Stash doesn't have yet, and spellings further off. A looser spelling rule doesn't help there (from 80 percent: 3 right, 4 wrong). Two models on a GPU PC, asked about those 36:
 
 | The 36 left over | Right | Wrong | Precision | Unknown | Time per scene |
 |---|---|---|---|---|---|
@@ -153,7 +167,7 @@ Both wrong ones are file names that contain an order with a studio's full name i
 | `qwen4:35b-a3b` | 16 of 16 | 3 | 84% | 47% | 3.8 s, loading included |
 | `gemma4:12b` | 15 of 16 | 7 | 68% | 39% | 1.5 s, loading included |
 
-So a model is worth it for what the spelling rule leaves, and `qwen4:35b-a3b` is the first choice on automatic. Both answered every request with valid JSON and refused nothing. The wrong ones are mostly plain descriptions read as names (`anna and the archer fish` as Ann Archer), so look at each suggestion before you accept it. The set is small, made up and not explicit: how often a model is right or refuses on your library may differ.
+So a model is worth it for what the spelling rule leaves, and `qwen4:35b-a3b` is the first choice on automatic. Both answered every request with valid JSON and refused nothing. The wrong ones are mostly plain descriptions read as names (`anna and the archer fish` as Ann Archer), so look through what it suggests and places before you move. The set is small, made up and not explicit: how often a model is right or refuses on your library may differ.
 
 ### Suggestion interface
 
@@ -174,7 +188,20 @@ mutation { runPluginOperation(plugin_id: "MRStashSanitize", args: { mode: "organ
 | `title` | Optional. Offered for scenes without a title |
 | `reason`, `source` | Shown with the suggestion. New ones replace that source's earlier ones for the same scene |
 
-The answer is `{saved, rejected: [{index, error}]}`. Suggestions are stored in `mrstash-sanitize/suggestions.json`. The scenes that need one are the rows with `"status": "review"` and `no_match` or `multi_performer` in `codes` in `assets/organize_plan.json`.
+The answer is `{saved, rejected: [{index, error}]}`. Suggestions are stored in `mrstash-sanitize/suggestions.json`. Only the plugin's own model task can place a scene; these always wait for you. The scenes that need one are the rows with `"status": "review"` and `no_match` or `multi_performer` in `codes` in `assets/organize_plan.json`.
+
+### The local model in the plan file
+
+For the phone apps and other readers of `assets/organize_plan.json`:
+
+| Field | |
+|---|---|
+| `model` | The whole plan: `message` (ready to show), `share` (`none`, `part`, `all`), `state` (`off`, `not_asked`, `done`, `stopped`, `error`) with `why`, `model` (its name), and counts: `placed`, `suggested`, `unknown`, `rejected`, `details`, `move`, `move_model`, `review`, `total`, `answered`, `failed`, `left` |
+| `rows[].basis` | `model`: placed by it, with `basis_id` = `studio:<id>` or `performer:<id>` |
+| `rows[].model` | `null`, or `result` (`placed`, `suggested`, `details`, `unknown`, `none`), `say` (ready to show), `where`, and `rejected` (suggestions it turned down) |
+| `rows[].details` | Performers found for a scene without any |
+
+In a decision for `organize_prepare`, `assign: true` on such a row saves its studio or performer and its `details`; `details: false` leaves the details out. The answer counts them in `assign`, `details` and `model`. While Make plan asks the model, the status file's `task` is `model`, and `organize_cancel` stops it; at the end it is `plan` again.
 
 ## Code
 
@@ -193,8 +220,8 @@ The headset app and MRStashDeviceAuth run *Scan for Dirty Filenames* and *Apply 
 Tests use made-up files only:
 
 ```
-python3 -m unittest discover -s tests       # about 3 s
+python3 -m unittest discover -s tests       # about 5 s
 python3 tests/e2e.py --shots /tmp/shots     # real Stash in Docker, real browser; about 35 s
-python3 tests/e2e_model.py                  # the same with a stand-in model server; about 15 s
+python3 tests/e2e_model.py                  # the same with a stand-in model server; about 20 s
 python3 tests/eval_models.py                # local models compared on made-up names (see its first lines)
 ```
