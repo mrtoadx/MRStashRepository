@@ -79,7 +79,7 @@ Off until you turn it on. A model on a server of your own reads the names of sce
 
 **Set it up with Ollama**
 
-1. Install [Ollama](https://ollama.com) on a computer with a good graphics card and get a model: `ollama pull gemma4:12b`. No model has been measured with this plugin yet; 8 to 12 billion parameters is a sensible start.
+1. Install [Ollama](https://ollama.com) on a computer with a good graphics card and get a model: `ollama pull gemma4:12b`. If the card has room for it, `qwen4:35b-a3b` guesses wrong less often (see *Is it worth it?*).
 2. If Ollama isn't on the same system as Stash, let it listen on the network: set the environment variable `OLLAMA_HOST=0.0.0.0` for Ollama and restart it. It has no password, so allow port 11434 in the firewall only for the computer that runs Stash.
 3. In the Organize tab press **Connect a local model…** (below the setup, no plan needed): enter the address and press **Save and test**.
 4. Confirm the server (Ollama doesn't say whether it is local only), tick *Use a local model*, and pick a model or leave it on automatic.
@@ -127,7 +127,15 @@ A server on your network can still pass requests on to the internet. It may decl
 
 Both wrong ones are file names that contain an order with a studio's full name in it. With 2,900 made-up names instead of 43 (`tests/eval_spelling.py`), 276 of 277 confident spelling suggestions were right, and 381 plain file names got none.
 
-36 scenes are left for a model, 16 of them with a name to find: initials, names Stash doesn't have yet, and spellings further off. A looser spelling rule doesn't help there (from 80 percent: 3 right, 4 wrong). **Real models haven't been measured yet**, so treat the model as an experiment for what's left.
+36 scenes are left for a model, 16 of them with a name to find: initials, names Stash doesn't have yet, and spellings further off. A looser spelling rule doesn't help there (from 80 percent: 3 right, 4 wrong). Two models on a GPU PC, asked about those 36:
+
+| The 36 left over | Right | Wrong | Precision | Unknown | Time per scene |
+|---|---|---|---|---|---|
+| No model | 0 of 16 | 2 | 0% | 94% | |
+| `qwen4:35b-a3b` | 16 of 16 | 3 | 84% | 47% | 3.8 s, loading included |
+| `gemma4:12b` | 15 of 16 | 7 | 68% | 39% | 1.5 s, loading included |
+
+So a model is worth it for what the spelling rule leaves, and `qwen4:35b-a3b` is the first choice on automatic. Both answered every request with valid JSON and refused nothing. The wrong ones are mostly plain descriptions read as names (`anna and the archer fish` as Ann Archer), so look at each suggestion before you accept it. The set is small, made up and not explicit: how often a model is right or refuses on your library may differ.
 
 ### Suggestion interface
 

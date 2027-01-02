@@ -29,7 +29,7 @@ import urllib.parse
 KEY_FILE, SETTINGS_FILE = "local_model.key", "model.json"
 LOCAL_NETS = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
                                                 "100.64.0.0/10", "::1/128", "fc00::/7", "fe80::/10")]
-PREFERRED = ("gemma4:12b", "qwen4:35b-a3b", "qwen3-vl:8b-instruct")    # tried in this order while no model is chosen
+PREFERRED = ("qwen4:35b-a3b", "gemma4:12b", "qwen3-vl:8b-instruct")    # tried in this order while no model is chosen
 NOT_NOW = (429, 502, 503, 504)          # busy or starting up: ask again
 REJECTED = (400, 415, 422, 500, 501)    # perhaps a field the server doesn't know: ask in a simpler form
 FORMS = ((True, True), (False, True), (True, False), (False, False))        # with reasoning_effort? with response_format?
