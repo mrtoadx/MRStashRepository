@@ -5,7 +5,7 @@ assets/coldstorage_status.json for the UI. That file holds counts, local paths a
 key, never object ids (they'd tie the opaque names in the storage to the original ones).
 
 The Cold Storage window's form talks to the modes in OPERATIONS through runPluginOperation, which answers at once:
-settings, save, test, restore_key, folders (the folder browser), and for the Compare view compare_rows (one page of the
+settings, save, test, restore_key, folders (the folder browser), folder (edit the list of folders to store), and for the Compare view compare_rows (one page of the
 last comparison) and compare_prepare (a selection made in it, for the apply_selection task). The comparison itself, the
 hashes it needed and the selections are 0600 files next to the password: full path lists never go into assets/. The NAS password arrives there and goes straight into a 0600 file in
 <Stash's config folder>/mrstash-coldstorage/, next to the key the plugin makes for a NAS. It never goes into Stash's
@@ -34,7 +34,7 @@ SESSION_COOKIE = None
 PRIVATE_DIR = None          # <Stash's config folder>/mrstash-coldstorage, set in main()
 PASSWORD_FILE, KEY_FILE = "nas.password", "coldstorage.key"
 
-TEXT_SETTINGS = ("nas_path", "nas_user", "local_dir", "storage_path", "zfs_dataset", "key_file", "zfs_command",
+TEXT_SETTINGS = ("nas_path", "nas_user", "storage_path", "zfs_dataset", "key_file", "zfs_command",
                  "compression", "compression_level")
 BOOL_SETTINGS = ("zfs_manage", "zfs_keep_unlocked", "skip_verify", "no_scan_after_download")
 
@@ -49,6 +49,7 @@ MODES = {
     "cleanup": "cleanup", "Clean up storage": "cleanup",
     "compare": "compare", "Compare with storage": "compare",
 }
+FOLDERS = "folders"             # setting: the folders to store, JSON [{"name", "path", "on"}]
 APPLY = "apply_selection"       # the task behind the Compare view's buttons: args token, confirmed, drive_ok
 
 
@@ -86,10 +87,14 @@ def settings_to_cfg(raw):
     def s(k):
         return str(raw.get(k) or "").strip()
 
+    folders = parse_folders(raw)
+    first = os.path.normpath(s("local_dir")) if s("local_dir") else ""
     return {
         "nas_path": s("nas_path"),
         "nas_user": s("nas_user"),
-        "local_dir": s("local_dir"),
+        "folders": folders,
+        # whose files a storage from before folders had names holds: local_dir is the one folder versions up to 1.3 had
+        "owner": next((f["name"] for f in folders if f["path"] == first), None) if first else "",
         "storage_path": s("storage_path"),
         "zfs_dataset": s("zfs_dataset"),
         "key_file": s("key_file"),
@@ -101,6 +106,115 @@ def settings_to_cfg(raw):
         "skip_verify": bool(raw.get("skip_verify")),
         "no_scan_after_download": bool(raw.get("no_scan_after_download")),
     }
+
+
+# ── The folders to store ───────────────────────────────────────────────────────
+# Kept in Stash's settings as JSON text. A folder's name is the start of its files' paths in the storage, so it never
+# changes; its path can (another mount, a moved folder). What the storage holds per folder is remembered from the last
+# run or connection test in STORED_FILE, so the window can show it, and offer folders that aren't in the list.
+
+STORED_FILE = "stored.json"
+
+
+def parse_folders(raw):
+    """[{"name", "path", "on"}]. Without a list yet: the single folder of versions up to 1.3."""
+    text = raw.get(FOLDERS)
+    if not text:
+        old = str(raw.get("local_dir") or "").strip()
+        return [{"name": free_name(old, ()), "path": os.path.normpath(old), "on": True}] if old else []
+    try:
+        given = json.loads(text)
+        return [{"name": str(f["name"]), "path": str(f["path"]), "on": f.get("on") is not False} for f in given]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise coldstorage.ColdStorageError("the list of folders in Stash's settings is damaged") from None
+
+
+def free_name(path, taken):
+    """A name for a folder that no other one has: its own, or with a number."""
+    base = "".join(c for c in os.path.basename(path.rstrip("/\\")) if ord(c) >= 32 and c not in "/\\").strip()[:80]
+    base, taken = base if base.strip(".") else "folder", {t.casefold() for t in taken}
+    name, n = base, 2
+    while name.casefold() in taken:
+        name, n = f"{base} {n}", n + 1
+    return name
+
+
+def stored_folders():
+    """{name: {"name", "files", "bytes", "compressed", "path"}} as the storage had it last time; path: where a folder in
+    it was on this machine, if it ever was. One folder without a name: from a version up to 1.3."""
+    return {f["name"]: f for f in colddelta.read_json(private_path(STORED_FILE)).get("folders") or []}
+
+
+def remember_stored(found, cfg):
+    """Keep what a run or a test said about the storage."""
+    if not PRIVATE_DIR or found is None:
+        return
+    old, paths = stored_folders(), {f["name"]: f["path"] for f in cfg["folders"]}
+    rows = [dict(f, path=paths.get(f["name"]) or old.get(f["name"], {}).get("path")) for f in found]
+    data = {"at": int(time.time()), "storage": cfg["nas_path"] or cfg["storage_path"] or cfg["zfs_dataset"], "folders": rows}
+    write_private(STORED_FILE, json.dumps(data).encode())
+
+
+def folder_list(cfg):
+    """What the window shows: the folders in the list, and those only the storage knows (`others`)."""
+    data = colddelta.read_json(private_path(STORED_FILE)) if PRIVATE_DIR else {}
+    same = data.get("storage") == (cfg["nas_path"] or cfg["storage_path"] or cfg["zfs_dataset"])
+    stored = {f["name"]: f for f in data.get("folders") or []} if same else {}
+    if "" in stored and cfg["folders"]:          # not rewritten with names yet
+        name = cfg["owner"] or (cfg["folders"][0]["name"] if cfg["owner"] == "" and len(cfg["folders"]) == 1 else "")
+        stored[name] = dict(stored.pop(""), name=name)
+    listed = []
+    for f in cfg["folders"]:
+        row = dict(f, here=os.path.isdir(f["path"]))
+        if same:
+            known = stored.pop(f["name"], {})
+            row.update({k: known.get(k, 0) for k in ("files", "bytes", "compressed")})
+        listed.append(row)
+    return {"folders": listed, "others": list(stored.values()), "stored_at": data.get("at") if same else None}
+
+
+def edit_folder(args, raw, store):
+    """One change to the list, saved at once. args.do: add (path; name: one of `others`, to connect the folder to the
+    files already stored under that name), path (name, path: it's somewhere else now), switch (name, on), remove (name:
+    its files stay, here and in the storage)."""
+    err, cfg, do = coldstorage.ColdStorageError, settings_to_cfg(raw), args.get("do")
+    folders, name, path = cfg["folders"], args.get("name"), args.get("path")
+    raw, mine = dict(raw or {}), next((f for f in folders if f["name"] == name), None)
+    if do != "add" and not mine:
+        raise err("that folder isn't in the list any more")
+    if do in ("add", "path"):
+        if not isinstance(path, str) or not os.path.isabs(path.strip()) or len(path) > 1000 or not usable_name(path):
+            raise err("enter the folder's full path, as Stash sees it")
+        path = os.path.normpath(path.strip())
+        if not os.path.isdir(path):
+            raise err(f"Stash can't see a folder {path}")
+        if not cfg["nas_path"] and cfg["storage_path"] and (coldstorage._inside(path, cfg["storage_path"]) or
+                                                            coldstorage._inside(cfg["storage_path"], path)):
+            raise err("the storage folder and a folder to store must not contain each other")
+    if do == "add":
+        others = {f["name"]: f for f in folder_list(cfg)["others"]}
+        if name is None:             # a folder that was in the list before gets its stored files back
+            name = next((n for n, f in others.items() if n and f.get("path") == path), None)
+        elif name not in others:
+            raise err("the storage has no files of that folder")
+        mine = {"name": name or free_name(path, [f["name"] for f in folders] + list(others)), "path": path, "on": True}
+        if name == "":               # the one folder of an earlier version
+            raw["local_dir"] = path
+        folders = folders + [mine]
+    elif do == "path":
+        if cfg["owner"] == name:
+            raw["local_dir"] = path
+        mine["path"] = path
+    elif do == "switch":
+        mine["on"] = args.get("on") is True
+    elif do == "remove":
+        folders = [f for f in folders if f is not mine]
+    else:
+        raise err("unknown change")
+    colddelta.Roots([(f["name"], f["path"]) for f in folders])       # refuses folders inside each other
+    raw[FOLDERS] = json.dumps(folders) if folders else "[]"
+    store(raw)
+    return dict(folder_list(settings_to_cfg(raw)), name=mine["name"])
 
 
 # ── The NAS password and key ───────────────────────────────────────────────────
@@ -150,9 +264,9 @@ def with_report(cfg):
 
 
 def load_report(cfg):
-    """The last comparison, or None when there is none for this folder."""
+    """The last comparison, or None when there is none for these folders."""
     report = colddelta.Report.load(private_path(REPORT_FILE))
-    if report and report.data.get("local_dir") == os.path.realpath(cfg["local_dir"] or os.sep):
+    if report and report.data.get("folders") == {f["name"]: os.path.realpath(f["path"]) for f in cfg["folders"]}:
         return report
     return None
 
@@ -160,12 +274,14 @@ def load_report(cfg):
 def query(args):
     """The filter in args -> keyword arguments for Report.select."""
     err = coldstorage.ColdStorageError
-    states, search = args.get("states"), args.get("search") or ""
+    states, search, folder = args.get("states"), args.get("search") or "", args.get("folder")
     if states is not None and (not isinstance(states, list) or any(s not in colddelta.STATES for s in states)):
         raise err("unknown state")
     if not isinstance(search, str) or len(search) > 1000:
         raise err("that search isn't valid")
-    return {"states": states, "search": search}
+    if folder is not None and not isinstance(folder, str):
+        raise err("that folder isn't valid")
+    return {"states": states, "search": search, "folder": folder}
 
 
 def whole(value, default=0):
@@ -183,10 +299,11 @@ def compare_rows(args, cfg):
     page = min(max(whole(args.get("page")), 0), max(0, (len(ids) - 1) // size))
     rows = [dict({k: report.rows[i][k] for k in ROW_FIELDS if k in report.rows[i]}, id=i)
             for i in ids[page * size:(page + 1) * size]]
-    return {"report": report.data["id"], "at": report.data["at"], "local_dir": report.data["local_dir"],
+    return {"report": report.data["id"], "at": report.data["at"],
+            "folders": sorted({report.folder(r["path"]) for r in report.rows} | set(report.data["folders"]), key=str.casefold),
             "storage": report.data["storage"], "warnings": report.data["warnings"][:50],
             "linked": report.data["linked"][:50], "unreadable": report.data["unreadable"][:50],
-            "history_known": report.data["history_known"], "counts": report.counts(), "total": len(ids),
+            "history_known": report.data["history_known"], "counts": report.counts(args.get("folder")), "total": len(ids),
             "total_bytes": sum(report.rows[i]["size"] for i in ids), "page": page, "page_size": size, "rows": rows}
 
 
@@ -242,7 +359,7 @@ def drop_selections(older_than):
 
 def public_settings(cfg):
     """What the form shows: never the password or the key, only whether they're set."""
-    return {"settings": cfg, "password_set": bool(read_private(PASSWORD_FILE)),
+    return {**folder_list(cfg), "settings": {k: v for k, v in cfg.items() if k not in (FOLDERS, "owner")}, "password_set": bool(read_private(PASSWORD_FILE)),
             "key_set": bool(read_private(KEY_FILE)), "own_key_file": bool(cfg["key_file"])}
 
 
@@ -272,10 +389,6 @@ def save_settings(args, raw, store):
             raise err("enter the NAS user name")
     elif not cfg["zfs_dataset"] and not cfg["storage_path"]:
         raise err("enter the NAS network path first")
-    if not os.path.isabs(cfg["local_dir"]):
-        raise err("enter the folder to store: its full path, as Stash sees it")
-    if not os.path.isdir(cfg["local_dir"]):
-        raise err(f"Stash can't see a folder {cfg['local_dir']}")
     if cfg["compression_level"] and not cfg["compression_level"].isdigit():
         raise err("the compression level must be a number")
     password = args.get("password")
@@ -382,13 +495,15 @@ def is_folder(entry):
         return False
 
 
-OPERATIONS = ("settings", "save", "test", "restore_key", "folders", "compare_rows", "compare_prepare")
+OPERATIONS = ("settings", "save", "test", "restore_key", "folders", "folder", "compare_rows", "compare_prepare")
 
 
 def operate(mode, args, raw, store):
     cfg = settings_to_cfg(raw)
     if mode == "save":
         return save_settings(args, raw, store)
+    if mode == "folder":
+        return edit_folder(args, raw, store)
     if mode == "restore_key":
         return restore_key(args, cfg)
     if mode == "compare_rows":
@@ -398,7 +513,9 @@ def operate(mode, args, raw, store):
     if mode == "test":
         if not cfg["nas_path"]:
             raise coldstorage.ColdStorageError("enter the NAS network path first")
-        return coldstorage.test_nas(with_secrets(cfg))
+        found = coldstorage.test_nas(with_secrets(cfg))
+        remember_stored(found.pop("stored_folders"), cfg)
+        return dict(found, **folder_list(cfg))
     return public_settings(cfg)
 
 
@@ -443,10 +560,15 @@ def run_task(mode, cfg, url=None, apikey=None, args=None):
             chosen = take_selection(args.get("token"))
             mode = status.data["mode"] = chosen["action"]
             extra = {"selection": chosen, "confirmed": args.get("confirmed") is True, "drive_ok": args.get("drive_ok") is True}
-        elif mode == "compare" and not PRIVATE_DIR:
+        elif args.get("folders") is not None:     # started for some folders, not for all that are on
+            if not isinstance(args["folders"], list) or not args["folders"]:
+                raise coldstorage.ColdStorageError("which folders?")
+            cfg = dict(cfg, only=args["folders"])
+        if mode == "compare" and not PRIVATE_DIR:
             private_path(REPORT_FILE)       # says what's wrong
         summary = coldstorage.run(with_report(with_secrets(cfg)), mode, log=log, progress=status.progress,
                                   forbidden_dirs=[PLUGIN_DIR], **extra)
+        remember_stored(summary.pop("stored_folders"), cfg)
     except (coldstorage.ColdStorageError, smbnas.NasError) as e:
         log(str(e), "e")
         status.finish("error", error=str(e))
@@ -457,10 +579,12 @@ def run_task(mode, cfg, url=None, apikey=None, args=None):
         raise
 
     if summary.get("downloaded") and url and not cfg.get("no_scan_after_download"):
+        roots = colddelta.Roots([(f["name"], f["path"]) for f in cfg["folders"]])
+        paths = sorted({roots.by_name[name] for name in summary.pop("downloaded_to")})
         res = graphql_query(url, apikey, "mutation($paths: [String!]) { metadataScan(input: {paths: $paths}) }",
-                            {"paths": [summary["local_dir"]]})
+                            {"paths": paths})
         if (res.get("data") or {}).get("metadataScan"):
-            log(f"Started a Stash scan of {summary['local_dir']} for the restored files")
+            log(f"Started a Stash scan of {', '.join(paths)} for the restored files")
             summary["scan_started"] = True
 
     failed = bool(summary.get("errors") or summary.get("damaged"))
@@ -476,7 +600,7 @@ def describe(s):
     if mode in colddelta.ALLOWED:
         return (f"{mode}: {s['action_files']} of {s['selected']} selected files done, {s['not_done']} skipped, "
                 f"{len(s['errors'])} errors. Storage holds {s['stored_files']} files")
-    moved = f"{s['moved']} moved, " if s.get("moved") else ""
+    moved = "".join(f"{s[k]} {what}, " for k, what in (("moved", "moved"), ("touched", "with a new date only")) if s.get(k))
     if mode == "preview":
         return (f"Preview: {s['upload']} to upload, {s['download']} to download, {moved}{s['same']} in sync, "
                 f"{s['kept_cold']} kept in storage only, {s['skipped']} skipped")
@@ -537,7 +661,11 @@ def main():
             out = {"error": str(e)}            # as a value: the window shows it on the form
         print(json.dumps({"output": out}))
         return
-    cfg = settings_to_cfg(raw_settings)
+    try:
+        cfg = settings_to_cfg(raw_settings)
+    except coldstorage.ColdStorageError as e:
+        log(str(e), "e")
+        sys.exit(1)
     sys.exit(run_task(mode, cfg, url, apikey, raw_args))
 
 

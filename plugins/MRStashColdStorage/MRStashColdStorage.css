@@ -62,11 +62,10 @@
 .mcs-group p { margin-bottom: 8px; }
 .mcs-tasks { border-top: 1px solid #333a45; padding-top: 14px; margin-top: 12px; align-items: center; }
 
-.mcs-field > label { margin: 0; }
-.mcs-with-btn, .mcs-pick-path { display: flex; gap: 8px; margin-top: 4px; }
-.mcs-with-btn input, .mcs-pick-path input { flex: 1 1 auto; min-width: 0; }
-.mcs-setup .mcs-with-btn input, .mcs-pick .mcs-pick-path input { margin-top: 0; }
-.mcs-with-btn .mcs-btn, .mcs-pick-path .mcs-btn { flex: none; }
+.mcs-pick-path { display: flex; gap: 8px; margin-top: 4px; }
+.mcs-pick-path input { flex: 1 1 auto; min-width: 0; }
+.mcs-pick .mcs-pick-path input { margin-top: 0; }
+.mcs-pick-path .mcs-btn { flex: none; }
 .mcs-pick { display: flex; flex-direction: column; width: min(560px, 100%); }
 .mcs-pick-library { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; max-height: 30vh; overflow: auto; }
 .mcs-pick-library .mcs-btn { font-size: 0.85rem; padding: 3px 9px; word-break: break-all; }
@@ -113,3 +112,15 @@
 .mcs-chip.mcs-cmp-deleted, .mcs-chip.mcs-cmp-conflict { background: #55282b; color: #ffb3b3; }
 .mcs-chip.mcs-cmp-moved { background: #1f3f55; color: #a8dcff; }
 .mcs-cmp-pages { align-items: center; margin: 10px 0 0; }
+
+.mcs-folder-group .mcs-actions { margin-top: 8px; }
+.mcs-folders { border: 1px solid #333a45; border-radius: 4px; background: #12151a; }
+.mcs-folders > p, .mcs-folders > h4 { margin: 10px 12px; }
+.mcs-folder { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 9px 12px; border-bottom: 1px solid #232830; }
+.mcs-folder:last-child { border-bottom: none; }
+.mcs-folder > input { flex: none; width: 18px; height: 18px; }
+.mcs-folder-what { flex: 1 1 220px; min-width: 0; word-break: break-word; font-size: 0.9rem; }
+.mcs-folder-what > * { display: block; margin: 0; }
+.mcs-folder-do { display: flex; flex-wrap: wrap; gap: 6px; }
+.mcs-folder-do .mcs-btn { font-size: 0.85rem; padding: 4px 10px; }
+@media (max-width: 560px) { .mcs-cmp-tools { flex-wrap: wrap; } .mcs-cmp-tools input { flex-basis: 100%; } }

@@ -1,4 +1,4 @@
-"""MRStash Cold Storage engine: syncs a local folder with a NAS folder or an encrypted ZFS dataset.
+"""MRStash Cold Storage engine: syncs local folders with one NAS folder or encrypted ZFS dataset.
 
 Standard library only, so it runs inside Stash's plugin environment and from a shell on the host.
 The Stash plugin (MRStashColdStorage.py) and the CLI at the bottom both call `run()`. What differs between the two
@@ -13,7 +13,7 @@ Storage layout (everything below the storage root):
     .lock                  present while a sync runs
 
 Nothing in the storage carries an original name, title, path or extension. Object names are random,
-not derived from content or names. The mapping back lives only in manifest.bin, which is compressed
+not derived from content or names. The mapping back lives only in manifest.bin ("<folder name>/<path in it>" -> object), which is compressed
 and then sealed with a key derived from the key file (the same file that unlocks the ZFS dataset).
 
 The storage is reached through a store object with paths relative to its root: LocalStore (a folder on this
@@ -38,9 +38,9 @@ import zlib
 
 import coldcrypt
 import smbnas
-from colddelta import (ALLOWED, DIRECTIONS, MTIME_SLACK_NS, PART_PREFIX, STATE_FILE, ColdStorageError, Hasher,  # noqa: F401
-                       Report, STATES, State, classify, drive_warnings, find_moves, local_path, make_plan, matches, plan,
-                       scan_local, tag)
+from colddelta import (ALLOWED, DIRECTIONS, MTIME_SLACK_NS, PART_PREFIX, STATE_FILE, UNFINISHED, UNLISTED,  # noqa: F401
+                       ColdStorageError, Hasher, Report, Roots, STATES, State, States, classify, drive_warnings, find_moves, make_plan,
+                       matches, plan, scan_local, scan_roots, tag)
 
 try:  # Python 3.14+
     from compression import zstd as _zstd
@@ -48,6 +48,7 @@ except ImportError:  # pragma: no cover - depends on the Python version
     _zstd = None
 
 FORMAT = 1
+MANIFEST_FORMATS = (1, 2)                 # 1: one folder without a name; 2: paths start with a folder's name
 FORMAT_FILE = "format"
 MANIFEST = "manifest.bin"
 MANIFEST_PREV = "manifest.bin.prev"
@@ -617,7 +618,7 @@ def open_nas(cfg):
 
 def test_nas(cfg):
     """Test connection: log in, write, read back and delete a file, and check the key against what's stored there.
-    Returns {"path", "free_bytes", "stored_files"}."""
+    Returns {"path", "free_bytes", "stored_files", "stored_folders"}."""
     key = read_key_file((cfg.get("key_file") or "").strip())
     store = open_nas(cfg)
     try:
@@ -631,8 +632,9 @@ def test_nas(cfg):
             _unlink_quietly(store, probe)
         if store.exists(probe):
             raise ColdStorageError("this user can write but not delete files there; cold storage needs both")
-        return {"path": store.name, "free_bytes": store.free(),
-                "stored_files": len(Manifest(store, key).load().files)}
+        manifest = Manifest(store, key).load()
+        return {"path": store.name, "free_bytes": store.free(), "stored_files": len(manifest.files),
+                "stored_folders": manifest.folders()}
     except OSError as e:
         raise ColdStorageError(f"{store.name}: {e}") from None
     finally:
@@ -644,7 +646,7 @@ def test_nas(cfg):
 class Manifest:
     def __init__(self, store, key):
         self.store, self.key = LocalStore(store) if isinstance(store, str) else store, key
-        self.files = {}
+        self.files, self.format = {}, 1
 
     def load(self):
         if not self.store.exists(MANIFEST):
@@ -654,16 +656,19 @@ class Manifest:
             self.files = {}
             return self
         data = json.loads(unseal(self.key, self.store.read(MANIFEST)))
-        if data.get("format") != FORMAT:
-            raise ColdStorageError(f"manifest format {data.get('format')} isn't supported")
+        self.format = data.get("format")
+        if self.format not in MANIFEST_FORMATS:
+            raise ColdStorageError(f"manifest format {self.format} isn't supported; update this plugin")
         self.files = data.get("files") or {}
         for rel, e in self.files.items():
             safe_rel(rel)
+            if self.format == 2 and "/" not in rel:
+                raise ColdStorageError(f"bad path in the manifest: {rel!r}")
             object_rel(e["id"])
         return self
 
     def save(self):
-        blob = seal(self.key, json.dumps({"format": FORMAT, "saved": int(time.time()), "files": self.files},
+        blob = seal(self.key, json.dumps({"format": self.format, "saved": int(time.time()), "files": self.files},
                                          separators=(",", ":"), sort_keys=True).encode())
         self.store.write(MANIFEST + ".part", blob)
         if self.store.exists(MANIFEST):
@@ -673,6 +678,36 @@ class Manifest:
     def ids(self):
         return {e["id"] for e in self.files.values()}
 
+    def folders(self):
+        """[{"name", "files", "bytes", "compressed"}]: what's stored for each folder. Format 1 has one, named ""."""
+        out = {}
+        for rel, e in self.files.items():
+            name = rel.partition("/")[0] if self.format == 2 else ""
+            f = out.setdefault(name, {"name": name, "files": 0, "bytes": 0, "compressed": 0})
+            f["files"] += 1
+            f["bytes"] += e["size"]
+            f["compressed"] += e["stored"]
+        return sorted(out.values(), key=lambda f: f["name"].casefold())
+
+    def fit(self, roots, owner):
+        """Make the paths fit the folders to store: a manifest from before folders had names (format 1) gets its
+        folder's name in front of every path. owner: that folder's name; "" when nothing says which one it was, None when
+        it was taken off the list. Only in memory until the next save."""
+        if not self.files:
+            self.format = 2 if roots.named else 1
+        elif roots.named and self.format == 1:
+            if owner == "" and len(roots.folders) == 1:
+                owner = roots.folders[0][0]
+            if not owner:
+                raise ColdStorageError("the files in this storage were stored by an earlier version, from a single folder, and "
+                                       "it isn't clear which of your folders that is. Have only that folder in the list, run a "
+                                       "sync or a backup once, then add the others")
+            self.files = {f"{owner}/{rel}": e for rel, e in self.files.items()}
+            self.format = 2
+        elif not roots.named and self.format == 2:
+            raise ColdStorageError("this storage holds folders with names; say which one this is (--folder NAME=PATH): "
+                                   + ", ".join(f["name"] for f in self.folders()))
+
 
 # ── Run ────────────────────────────────────────────────────────────────────────
 
@@ -681,14 +716,18 @@ def _free(path):
 
 
 class Syncer:
-    def __init__(self, local_dir, store, key, codec="gzip", level=None, verify=True, log=print, progress=None,
+    def __init__(self, roots, store, key, codec="gzip", level=None, verify=True, log=print, progress=None,
                  encrypt=False):
-        self.local_dir, self.store, self.key, self.encrypt = local_dir, store, key, encrypt
+        self.roots, self.store, self.key, self.encrypt = roots, store, key, encrypt
         self.codec, self.level, self.verify = codec, level, verify
         self.log, self.progress = log, progress or (lambda done, total, msg: None)
         self.manifest = Manifest(store, key).load()
         self.garbage = []
         self.last_save = time.monotonic()
+
+    def listed(self):
+        """The manifest's entries of the folders in the list. The others are another machine's, or were taken off."""
+        return {rel: e for rel, e in self.manifest.files.items() if rel in self.roots}
 
     def checkpoint(self, force=False):
         """Save the manifest when it's time, then delete the objects it no longer needs. True when it did."""
@@ -731,7 +770,7 @@ class Syncer:
             return _decompress_to(DecryptedReader(f, self.key, oid) if enc else f, dst, codec)
 
     def upload(self, rel, local_stat):
-        src = os.path.join(self.local_dir, safe_rel(rel))
+        src = self.roots.path(rel)
         size, mtime = local_stat
         if self.store.free() < size + RESERVE_BYTES:
             raise ColdStorageError(f"not enough room in the storage for a {size} byte file")
@@ -767,8 +806,9 @@ class Syncer:
 
     def download(self, rel):
         e = self.manifest.files[rel]
-        dst = os.path.join(self.local_dir, safe_rel(rel))
-        if not _inside(dst, self.local_dir):
+        safe_rel(rel)
+        dst = self.roots.path(rel)
+        if not _inside(dst, self.roots.by_name[self.roots.name(rel)]):
             raise ColdStorageError(f"{rel} would land outside the local folder")
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         if _free(os.path.dirname(dst)) < e["size"] + RESERVE_BYTES:
@@ -817,15 +857,13 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=(), select
     """One cold storage run. mode: preview | sync | upload | download | check | verify | cleanup | compare, or with a
     selection (Report.selection) keep | restore | delete. delete also needs confirmed, and drive_ok when files may be
     missing because a drive isn't mounted.
-    cfg keys: local_dir, nas_path + nas_user + nas_password (a NAS; wins over the ZFS keys), storage_path, zfs_dataset, zfs_manage, zfs_keep_unlocked, zfs_command, key_file,
-    compression, compression_level, skip_verify, report_file (the comparison, rewritten by every run that looks at both
-    sides except preview), hash_cache. Returns a summary dict (no opaque ids in it)."""
-    local_dir = (cfg.get("local_dir") or "").strip()
-    if not local_dir or not os.path.isabs(local_dir):
-        raise ColdStorageError("set Folder to store: the absolute path of the folder to sync")
-    if not os.path.isdir(local_dir):
-        raise ColdStorageError(f"local folder {local_dir} doesn't exist")
-    local_dir = os.path.realpath(local_dir)
+    cfg keys: folders ([{"name", "path", "on"}]; or local_dir, one folder without a name), only (names of the folders to
+    do; default: those that are on. Moves are followed between all of them, and compare always looks at all), owner (see
+    Manifest.fit), nas_path + nas_user + nas_password (a NAS; wins over the ZFS keys), storage_path, zfs_dataset, zfs_manage,
+    zfs_keep_unlocked, zfs_command, key_file, compression, compression_level, skip_verify, report_file (the comparison,
+    rewritten by every run that looks at both sides except preview), hash_cache.
+    Returns a summary dict (no opaque ids in it)."""
+    roots, only = _folders_of(cfg, mode)
     codec = (cfg.get("compression") or "gzip").strip().lower()
     level = cfg.get("compression_level")
     level = int(level) if str(level or "").strip() else None
@@ -833,14 +871,14 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=(), select
     key_file = (cfg.get("key_file") or "").strip()
     nas = bool((cfg.get("nas_path") or "").strip())
     storage = "" if nas else (cfg.get("storage_path") or "").strip()
-    key = read_key_file(key_file, [local_dir] + ([storage] if storage else []) + list(forbidden_dirs))
+    key = read_key_file(key_file, list(roots.by_name.values()) + ([storage] if storage else []) + list(forbidden_dirs))
     direction = DIRECTION_OF.get(mode)
     progress = progress or (lambda done, total, msg: None)
     if mode in ALLOWED:
         if not selection or selection.get("action") != mode:
             raise ColdStorageError("nothing was selected")
-        if selection["local_dir"] != local_dir:
-            raise ColdStorageError("the folder to store has changed since the comparison; compare again")
+        if any(roots.by_name.get(name) != path for name, path in selection["folders"].items()):
+            raise ColdStorageError("the folders to store have changed since the comparison; compare again")
         if mode == "delete" and not confirmed:
             raise ColdStorageError("deleting from the storage wasn't confirmed")
 
@@ -848,15 +886,19 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=(), select
         store, root = session.store, session.root
         if nas:
             pass
-        elif _inside(root, local_dir) or _inside(local_dir, root):
+        elif any(_inside(root, path) or _inside(path, root) for path in roots.by_name.values()):
             raise ColdStorageError("the local folder and the storage folder must not contain each other")
         if not nas and _inside(key_file, root):
             raise ColdStorageError("keep the key file outside the storage")
-        s = Syncer(local_dir, store, key, codec, level, verify=not cfg.get("skip_verify"), log=log,
+        s = Syncer(roots, store, key, codec, level, verify=not cfg.get("skip_verify"), log=log,
                    progress=progress, encrypt=nas)
-        summary = {"mode": mode, "local_dir": local_dir, "storage": store.name, "stored_files": len(s.manifest.files),
-                   "stored_bytes": sum(e["size"] for e in s.manifest.files.values()),
-                   "stored_compressed_bytes": sum(e["stored"] for e in s.manifest.files.values())}
+        summary = {"mode": mode, "storage": store.name}
+
+        def stored_now():
+            summary.update(stored_files=len(s.manifest.files), stored_folders=s.manifest.folders(),
+                           stored_bytes=sum(e["size"] for e in s.manifest.files.values()),
+                           stored_compressed_bytes=sum(e["stored"] for e in s.manifest.files.values()))
+        stored_now()
 
         if mode in ("check", "verify", "cleanup"):
             orphans, absent = s.objects()
@@ -888,6 +930,9 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=(), select
 
         if mode in ALLOWED and selection["storage"] != store.name:
             raise ColdStorageError("the storage has changed since the comparison; compare again")
+        s.manifest.fit(roots, cfg.get("owner", ""))
+        stored_now()
+        summary["folders"] = [{"name": n, "path": p} for n, p in roots.folders if n in only or mode in (*ALLOWED, "compare")]
         look = Look(s, cfg, log, progress)
         summary.update(look.warn())
         if mode == "compare":
@@ -897,13 +942,39 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=(), select
         if mode in ALLOWED:
             _run_selection(s, look, mode, selection, drive_ok, summary)
         else:
-            if not _run_plan(s, look, mode, direction, summary):
+            if not _run_plan(s, look, mode, direction, only, summary):
                 return summary
         progress(1, 1, "done")
-        summary.update({"stored_files": len(s.manifest.files),
-                        "stored_bytes": sum(e["size"] for e in s.manifest.files.values()),
-                        "stored_compressed_bytes": sum(e["stored"] for e in s.manifest.files.values())})
+        stored_now()
         return summary
+
+
+def _folders_of(cfg, mode):
+    """(Roots, names of the folders this run is about) from cfg."""
+    given = cfg.get("folders")
+    if given is None:
+        path = (cfg.get("local_dir") or "").strip()
+        given = [{"name": "", "path": path}] if path else []
+    for f in given:
+        if not os.path.isabs(f["path"]):
+            raise ColdStorageError(f"the path of a folder to store must be absolute: {f['path']!r}")
+    roots = Roots([(f["name"], f["path"]) for f in given])
+    if mode in ("check", "verify", "cleanup"):        # about the storage only
+        return roots, set()
+    if not given:
+        raise ColdStorageError("add a folder to store first")
+    only = cfg.get("only")
+    if only is None:
+        only = [f["name"] for f in given if f.get("on", True)]
+        if not only and mode in DIRECTION_OF:
+            raise ColdStorageError("every folder is switched off; switch one on, or start one folder by itself")
+    for name in only:
+        if name not in roots.by_name:
+            raise ColdStorageError(f"there's no folder {name!r} in the list")
+    missing = [roots.by_name[n] for n in only if not os.path.isdir(roots.by_name[n])]
+    if missing and (len(missing) == len(only) or not roots.named) and mode not in ALLOWED:
+        raise ColdStorageError(f"local folder {', '.join(missing)} doesn't exist. Is its drive mounted?")
+    return roots, set(only)
 
 
 class Look:
@@ -911,22 +982,28 @@ class Look:
 
     def __init__(self, syncer, cfg, log, progress):
         self.s, self.cfg, self.log, self.progress = syncer, cfg, log, progress
-        self.local_dir = syncer.local_dir
+        self.roots = syncer.roots
         last = Report.load(cfg.get("report_file"))
-        self.noticed = last.noticed() if last and last.data.get("local_dir") == self.local_dir else {}
-        self.state = State(self.local_dir)
-        self.scan = scan_local(self.local_dir)
+        self.noticed = last.noticed(self.roots) if last else {}
+        self.scan = scan_roots(self.roots)
+        self.state = States(self.roots, self.scan, syncer.listed())
         self.find()
 
     def find(self):
         """Look for moved files."""
-        self.hasher = Hasher(self.local_dir, self.cfg.get("hash_cache"), self.progress)
-        self.found = find_moves(self.scan, self.s.manifest.files, self.state, self.hasher)
+        self.hasher = Hasher(self.roots, self.cfg.get("hash_cache"), self.progress)
+        self.found = find_moves(self.scan, self.s.listed(), self.state, self.hasher)
         self.hasher.save()
 
     def warn(self):
         """Log and return what the user should know before trusting "missing"."""
         out = {}
+        if self.scan.offline:
+            out["offline_folders"] = [f"{n} ({self.roots.by_name[n]})" for n in self.scan.offline]
+            self.log(f"Not there, so left alone: {', '.join(out['offline_folders'])}. Is a drive not mounted?", "w")
+        if self.scan.unfinished:
+            out["unfinished"] = self.scan.unfinished
+            self.log(f"{self.scan.unfinished} unfinished downloads ({UNFINISHED}) aren't stored")
         if self.scan.linked:
             out["linked_folders"] = self.scan.linked[:50]
             self.log(f"{len(self.scan.linked)} linked folders (symlinks) aren't followed: their files aren't stored", "w")
@@ -937,44 +1014,55 @@ class Look:
             out["drive_warning"] = True
             self.log("Many files that were stored from here, or a whole folder of them, are missing. If that's "
                      "unexpected, check that every drive is mounted", "w")
-        if not self.state.found and self.s.manifest.files:
+        if not self.state.found and self.s.listed():
             out["no_history"] = True
-            self.log("No record of earlier syncs in the local folder, so files only in the storage have an unknown "
+            self.log("No record of earlier syncs in a local folder, so its files only in the storage have an unknown "
                      "history; a sync downloads them", "w")
         return out
 
     def rows(self):
-        return classify(self.scan, self.s.manifest.files, self.state, self.found, self.hasher.failed, self.noticed)
+        rows = classify(self.scan, self.s.listed(), self.state, self.found, self.hasher.failed, self.noticed)
+        rows += [{"path": rel, "state": UNLISTED, "size": e["size"], "mtime": e["mtime_ns"] // 10 ** 9, "tag": tag(e)}
+                 for rel, e in self.s.manifest.files.items() if rel not in self.roots]
+        return sorted(rows, key=lambda r: r["path"])
 
     def warnings(self):
-        return drive_warnings(self.rows(), self.scan)
+        return drive_warnings([r for r in self.rows() if r["state"] != UNLISTED], self.scan, self.roots)
 
     def report(self, save=False):
-        r = Report.build(self.local_dir, self.s.store.name, self.rows(), self.scan, self.state.found)
+        r = Report.build(self.roots, self.s.store.name, self.rows(), self.scan, self.state.found)
         if save and self.cfg.get("report_file"):
             r.save(self.cfg["report_file"])
         return r
 
     def finish(self):
         """After a run that changed something: what's on both sides now, in the state file and the comparison."""
-        self.scan = scan_local(self.local_dir)
-        self.state.refresh(self.scan, self.s.manifest.files, self.noticed)
+        self.scan = scan_roots(self.roots)
+        self.state.refresh(self.scan, self.s.listed(), self.noticed)
         self.state.save()
         if self.cfg.get("report_file"):
             self.find()
             self.report(save=True)
 
 
-def _run_plan(s, look, mode, direction, summary):
-    """preview, sync, upload and download. False when there's nothing to finish (preview)."""
+def _run_plan(s, look, mode, direction, only, summary):
+    """preview, sync, upload and download, for the folders in only. False when there's nothing to finish (preview)."""
     log, progress, state, local, moves = s.log, s.progress, look.state, look.scan.files, look.found.moves
-    p, after = make_plan(look.scan, s.manifest.files, state, direction, look.found, look.hasher.failed)
+    p, after = make_plan(look.scan, s.listed(), state, direction, look.found, look.hasher.failed)
+    p = {k: [x for x in v if s.roots.name(x[0] if k == "skipped" else x) in only] for k, v in p.items()}
+    suspect = [n for n in state.suspect if n in only]
+    if direction == "both" and suspect:      # a sync never fills an empty folder: that's what Restore is for
+        p["download"] = [r for r in p["download"] if s.roots.name(r) not in suspect]
+        summary["empty_folders"] = [s.roots.by_name[n] for n in suspect]
+        log(f"Empty, though files are stored from there: {', '.join(summary['empty_folders'])}. Left alone: is a drive not "
+            "mounted? To bring the files back, restore the folder", "w")
     applies = direction != "download"           # a download never changes stored paths
     targets = set(moves.values()) if applies else set()
     p["same"] = [r for r in p["same"] if r not in targets]
     summary.update({k: len(v) for k, v in p.items()})
     summary["moved"] = len(targets)
     summary["moves"] = [f"{old} -> {new}" for old, new in sorted(moves.items())][:500] if applies else []
+    summary["edited"], summary["touched"] = (len(look.found.edited), len(look.found.touched)) if applies else (0, 0)
     summary["upload_bytes"] = sum(local[r][0] for r in p["upload"])
     summary["download_bytes"] = sum(s.manifest.files[r]["size"] for r in p["download"])
     detail = p["skipped"][:200] + [(r, "symlink or special file") for r in sorted(look.scan.skipped)[:50]]
@@ -983,12 +1071,12 @@ def _run_plan(s, look, mode, direction, summary):
     if mode == "preview":
         return False
 
-    if targets:
-        s.manifest.files = after
+    if applies and (moves or look.found.edited or look.found.touched):
+        s.manifest.files = {**{r: e for r, e in s.manifest.files.items() if r not in s.roots}, **after}
         s.checkpoint(force=True)
         for new in targets:
             state.mark(new)
-        log(f"Followed {len(targets)} moved files")
+        log(f"Followed {len(targets) + len(look.found.edited)} moved files")
 
     total, done, errors, uploaded, downloaded = len(p["upload"]) + len(p["download"]), 0, [], [], []
     try:
@@ -1022,6 +1110,7 @@ def _run_plan(s, look, mode, direction, summary):
             state.save()           # also when the run fails: what was synced counts as having been here
     look.finish()
     summary.update({"uploaded": len(uploaded), "downloaded": len(downloaded), "downloaded_paths": downloaded[:500],
+                    "downloaded_to": sorted({s.roots.name(r) for r in downloaded}),
                     "errors": errors[:200]})
     return True
 
@@ -1048,9 +1137,9 @@ def _run_selection(s, look, action, selection, drive_ok, summary):
     is skipped and reported."""
     state, skipped, todo = look.state, [], []
     if action == "delete":
-        known = {(w["kind"], w.get("folder")) for w in selection["warnings"]}
-        now = look.warnings()
-        if any((w["kind"], w.get("folder")) not in known for w in now):
+        known = {(w["root"], w["kind"], w.get("folder")) for w in selection["warnings"]}
+        now = [w for w in look.warnings() if w["root"] in selection["folders"]]
+        if any((w["root"], w["kind"], w.get("folder")) not in known for w in now):
             raise ColdStorageError("more files are missing here than at the comparison; a drive may not be mounted. "
                                    "Nothing was deleted: compare again")
         if now and not drive_ok:
@@ -1063,14 +1152,16 @@ def _run_selection(s, look, action, selection, drive_ok, summary):
             return "no longer in the storage under this name"
         if tag(entry) != row["tag"]:
             return "stored again since the comparison"
+        if row["state"] == UNLISTED:
+            return "its folder is in the list now" if rel in s.roots else None
         lo = look.scan.files.get(rel)
         if row["state"] == "newer_there":
             try:
-                st = os.stat(local_path(s.local_dir, rel))
+                st = os.stat(s.roots.path(rel))
             except OSError:
                 return "deleted here since the comparison"
             return None if [st.st_size, st.st_mtime_ns] == list(row["local"]) else "changed here since the comparison"
-        if lo or os.path.lexists(local_path(s.local_dir, rel)):
+        if lo or os.path.lexists(s.roots.path(rel)):
             return "it's back in the local folder"
         if rel in look.found.moves:
             return f"it's here as {look.found.moves[rel]}"
@@ -1103,7 +1194,8 @@ def _run_selection(s, look, action, selection, drive_ok, summary):
                     break
         finally:
             state.save()
-        summary.update({"downloaded": len(done), "downloaded_paths": done[:500]})
+        summary.update({"downloaded": len(done), "downloaded_paths": done[:500],
+                        "downloaded_to": sorted({s.roots.name(r) for r in done})})
     look.finish()
     summary.update({"action_files": len(done), "action_bytes": sum(sizes[r] for r in done), "selected": len(selection["rows"]),
                     "not_done": len(skipped), "skipped_detail": skipped[:200], "errors": errors[:200]})
@@ -1114,11 +1206,14 @@ def _run_selection(s, look, action, selection, drive_ok, summary):
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="MRStash Cold Storage: sync a folder with a NAS or an encrypted ZFS dataset")
+    ap = argparse.ArgumentParser(description="MRStash Cold Storage: sync folders with a NAS or an encrypted ZFS dataset")
     ap.add_argument("mode", choices=["preview", "sync", "upload", "download", "check", "verify", "cleanup", "compare",
                                      "keep", "restore", "delete"],
                     help="keep, restore and delete work on files picked from the last compare (--state, --search, --path)")
-    ap.add_argument("--local", required=True, help="local folder to sync")
+    ap.add_argument("--folder", action="append", default=[], metavar="NAME=PATH",
+                    help="a folder to sync and its name in the storage, as in the plugin's list; can be repeated")
+    ap.add_argument("--only", action="append", metavar="NAME", help="sync, back up or restore just this folder; can be repeated")
+    ap.add_argument("--local", default="", help="instead of --folder: one folder, for a storage that holds only that")
     ap.add_argument("--nas", default="", help=r"NAS network path, e.g. \\192.168.1.20\stash-cold")
     ap.add_argument("--user", default="", help="NAS user name")
     ap.add_argument("--password-file", default="", help="file holding the NAS password (never an argument)")
@@ -1148,10 +1243,17 @@ def main(argv=None):
         with open(a.password_file) as f:
             password = f.read().rstrip("\r\n")
     cfg = {"nas_path": a.nas, "nas_user": a.user, "nas_password": password,
-           "local_dir": a.local, "storage_path": a.storage, "zfs_dataset": a.dataset, "key_file": a.key_file,
+           "storage_path": a.storage, "zfs_dataset": a.dataset, "key_file": a.key_file,
            "zfs_manage": a.manage, "zfs_keep_unlocked": a.keep_unlocked, "zfs_command": a.zfs_command,
            "compression": a.compression, "compression_level": a.level, "skip_verify": a.skip_verify,
            "report_file": os.path.abspath(a.report) if a.report else ""}
+
+    if a.folder:
+        cfg["folders"] = [dict(zip(("name", "path"), f.partition("=")[::2])) for f in a.folder]
+    else:
+        cfg["local_dir"] = a.local
+    cfg["only"] = a.only
+    places = [f["path"] for f in cfg.get("folders", [])] or [a.local]
 
     def log(msg, level="i"):
         print(("" if level in "id" else level.upper() + ": ") + msg, file=sys.stderr)
@@ -1161,9 +1263,11 @@ def main(argv=None):
         return [i for i in ids if not a.path or report.rows[i]["path"] in a.path]
 
     try:
+        if a.folder and a.local or not (a.folder or a.local):
+            raise ColdStorageError("say what to sync: --folder NAME=PATH for each folder, or --local PATH")
         if a.mode in (*ALLOWED, "compare") and not a.report:
             raise ColdStorageError("give --report FILE, outside the folder to store")
-        if a.report and _inside(cfg["report_file"], a.local):
+        if a.report and any(_inside(cfg["report_file"], p) for p in places):
             raise ColdStorageError("keep the --report file outside the folder to store")
         selection = None
         if a.mode in ALLOWED:

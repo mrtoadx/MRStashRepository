@@ -93,6 +93,24 @@ Off until you turn it on. A model on a server of your own reads the names of sce
 
 Others: LM Studio has port 1234 (*Serve on Local Network* on), `llama-server` has 8080 (`--host 0.0.0.0`, and `--api-key` for a key). The address may end in `/v1` or not, and may have a path before it. Enter an API key if the server wants one; over plain `http://` it crosses your network unencrypted. For an `https://` address with a certificate of its own, paste the CA certificate.
 
+**With GenHub**
+
+1. On the GenHub host, in its folder: `python3 -m genhub add-client stash-sanitize --title "Stash: Sanitize"` prints the base URL and the API key. The key is shown once; if it's lost, the same command with `--new-key` makes a new one and ends the old one.
+2. Address: `https://<GenHub's IP address>:8091/llm` (with or without `/v1`). It needs no DNS. Use `https://`: GenHub answers `http://` from another computer with a redirect, which the plugin doesn't follow.
+3. CA certificate: open `https://<GenHub's IP address>:8091/ca.crt` and paste the whole file, `-----BEGIN` and `-----END` lines included. To be sure it's the right one, compare it with `ca/ca.crt` in GenHub's data folder. GenHub's own domain (`https://<domain>/llm`) needs no CA certificate, but Stash has to be able to look the name up.
+
+**Stash behind a VPN container (gluetun)**
+
+With `network_mode: "service:gluetun"` or `container:gluetun`, Stash uses gluetun's network, so these settings go on the **gluetun** service. Docker refuses `extra_hosts` on Stash itself.
+
+| Message in the tab | Cause | What to do |
+|---|---|---|
+| *The name … can't be looked up* | gluetun asks public DNS servers, which don't know a name that only your router has. It also drops answers that point to a private address | Enter the IP address. Or keep the name and add it to gluetun: `extra_hosts: ["models.example:192.168.1.20"]` |
+| *doesn't answer* | gluetun's firewall blocks your network | On gluetun: `FIREWALL_OUTBOUND_SUBNETS=192.168.1.0/24` (your network; it must not overlap the VPN's own addresses) |
+| *certificate isn't accepted* | The network works. The CA is missing, or the certificate is for another address | What the message says |
+
+After a change to gluetun, recreate it and then the containers that use its network: `docker compose up -d --force-recreate gluetun stash`.
+
 The key is kept in `<Stash config folder>/mrstash-sanitize/local_model.key` (mode 0600), never in Stash's settings, and is sent only to the address it was entered for. If you change the address, enter it again.
 
 **Does the server keep it local?**

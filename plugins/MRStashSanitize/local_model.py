@@ -41,11 +41,11 @@ class LocalError(Exception):
 
 
 class Busy(Exception):
-    """Not now: the server is busy or starting up. Ask again later, after `retry` seconds if it said so."""
+    """Not now: the server is busy or starting up. Ask again later, after `retry` seconds if it said so. `hint`: what to check, for the settings form."""
 
-    def __init__(self, text, retry=None):
+    def __init__(self, text, retry=None, hint=""):
         super().__init__(text)
-        self.retry = retry
+        self.retry, self.hint = retry, hint
 
 
 class BadAnswer(Exception):
@@ -126,7 +126,8 @@ class Net:
         try:
             found = [ipaddress.ip_address(a[4][0].split("%")[0]) for a in self.resolve(host, port, type=socket.SOCK_STREAM)]
         except (OSError, ValueError, UnicodeError):
-            raise LocalError(f"The name {host} can't be looked up from where Stash runs.")
+            raise LocalError(f"The name {host} can't be looked up from where Stash runs. A name that only your router knows is often unknown inside a container, "
+                             "above all behind a VPN container such as gluetun. Enter the server's IP address instead, or give the container the name with extra_hosts (see the README).")
         found = [getattr(a, "ipv4_mapped", None) or a for a in found]
         if not found or not all(any(a.version == n.version and a in n for n in LOCAL_NETS) for a in found):
             raise LocalError(f"{host} isn't on your local network, so nothing is sent there.")
@@ -175,7 +176,27 @@ def refuse(r):
     if r.status in (401, 403):
         raise LocalError("The local model server doesn't accept the API key, or wants one. Enter it under Local model.")
     if 300 <= r.status < 400:
-        raise LocalError("The local model server sends requests on to another address. That isn't followed; enter the right address under Local model.")
+        raise LocalError("The local model server sends requests on to another address. That isn't followed; enter the right address under Local model (if it starts with http://, try https://).")
+
+
+def tls_problem(e, address, ca):
+    """What to do about a failed https connection, or "" if it may just be down."""
+    if isinstance(e, ssl.SSLCertVerificationError):
+        start, host = "The local model server's certificate isn't accepted: ", urllib.parse.urlsplit(address).hostname
+        if e.verify_code in (9, 10):                # X509_V_ERR_CERT_NOT_YET_VALID, _HAS_EXPIRED
+            return start + "it has expired or isn't valid yet. Renew it on the server, and check the clock where Stash runs."
+        if e.verify_code in (62, 64):               # X509_V_ERR_HOSTNAME_MISMATCH, _IP_ADDRESS_MISMATCH
+            return start + f"it isn't made for {host}. Enter the address the certificate is made for under Local model."
+        if ca:
+            return start + "it doesn't belong to the CA certificate you entered. Paste the right one under Local model."
+        return (start + "Stash doesn't know the CA that signed it. Paste that CA's certificate under Local model: the whole text of its file, from "
+                f"-----BEGIN CERTIFICATE----- to -----END CERTIFICATE-----, never a key. GenHub offers it at {urllib.parse.urljoin(address, '/ca.crt')}; other servers keep it in their own settings.")
+    reason = getattr(e, "reason", None) or ""
+    if reason in ("WRONG_VERSION_NUMBER", "RECORD_LAYER_FAILURE", "HTTP_REQUEST"):
+        return "There is no https at that address and port. Try http:// under Local model, or another port."
+    if "ALERT_INTERNAL_ERROR" in reason or "UNRECOGNIZED_NAME" in reason:
+        return "The server at that address has no certificate for it. Enter the server's name instead of its IP address, or another port, under Local model."
+    return ""
 
 
 def is_cloud(model):
@@ -269,10 +290,12 @@ class LocalModel:
             finally:
                 r.close()
                 conn.close()
-        except ssl.SSLCertVerificationError:
-            raise LocalError("The local model server's certificate isn't accepted. Enter its CA certificate under Local model.")
-        except (OSError, http.client.HTTPException):
-            raise Busy("The local model server doesn't answer")
+        except (OSError, http.client.HTTPException) as e:
+            problem = tls_problem(e, self.settings["address"], self.settings["ca"]) if isinstance(e, ssl.SSLError) else ""
+            if problem:
+                raise LocalError(problem)
+            raise Busy("The local model server doesn't answer", hint=". Check that it runs and that address and port are right. If Stash runs in a container behind a VPN "
+                       "container such as gluetun, that one has to let it reach your network (FIREWALL_OUTBOUND_SUBNETS, see the README).")
         try:
             d = json.loads(raw)
         except ValueError:
@@ -430,7 +453,7 @@ class LocalModel:
                 out["trust"] = self.settings["trust"]
                 self.choose(seen["models"])
             except (LocalError, Busy) as e:
-                out["problem"] = str(e)
+                out["problem"] = str(e) + getattr(e, "hint", "")
         return out
 
 

@@ -1,21 +1,21 @@
 name: MRStashColdStorage
-description: Cold storage for a Stash library folder on a NAS. Open Cold Storage (MRStash menu or the navbar icon) and enter the NAS network path, user, password and the folder to store. Sync uploads new and changed files and downloads files from the storage, compressed. On the NAS everything is encrypted and under opaque names. An encrypted ZFS dataset on the Stash host works too (Advanced).
-version: 1.3.0
+description: Cold storage for your library folders on a NAS. Open Cold Storage (MRStash menu or the navbar icon), enter the NAS network path, user and password, and add the folders to back up. They all go into one encrypted place on the NAS, and each can be backed up or restored by itself. Files moved or renamed here are followed without uploading them again. An encrypted ZFS dataset on the Stash host works too (Advanced).
+version: 1.4.0
 exec:
   - python3
   - "{pluginDir}/MRStashColdStorage.py"
 interface: raw
 tasks:
   - name: Sync with storage
-    description: Two-way sync of the folder with the storage. Uploads new and changed files, downloads files that are newer in the storage or new to this folder. A file moved or renamed here is moved in the storage without uploading it again. A file deleted here stays in the storage only.
+    description: Two-way sync of the folders that are ticked in the Cold Storage window. Uploads new and changed files, downloads files that are newer in the storage or new to these folders. A file moved or renamed here is moved in the storage without uploading it again. A file deleted here stays in the storage only.
     defaultArgs:
       mode: sync
   - name: Upload to storage
-    description: Uploads new and changed files from the folder, and follows moved files. Never changes local files.
+    description: Uploads new and changed files from the ticked folders, and follows moved files. Never changes local files.
     defaultArgs:
       mode: upload
   - name: Download from storage
-    description: Restores every stored file that is missing here or newer in the storage, then asks Stash to scan the folder.
+    description: Restores every stored file that is missing in the ticked folders or newer in the storage, then asks Stash to scan them.
     defaultArgs:
       mode: download
   - name: Preview sync
@@ -23,7 +23,7 @@ tasks:
     defaultArgs:
       mode: preview
   - name: Compare with storage
-    description: Works out what differs between the folder and the storage, for the Compare view in the Cold Storage window. Changes nothing in either.
+    description: Works out what differs between the folders and the storage, for the Compare view in the Cold Storage window. Changes nothing in either.
     defaultArgs:
       mode: compare
   - name: Check storage
