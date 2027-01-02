@@ -984,6 +984,7 @@
 .og-model-confirm { margin: 0 0 10px; }
 .og-model-note { font-size: 13px; line-height: 1.5; color: #cfd8dc; background: rgba(179, 157, 219, 0.08); border: 1px solid rgba(179, 157, 219, 0.3); border-radius: 8px; padding: 8px 12px; overflow-wrap: anywhere; }
 .og-model-note .og-badge { margin-left: 0; }
+.og-by-folder { color: #80cbc4; border-color: rgba(128, 203, 196, 0.4); }
 .og-model-bad { border-color: rgba(255, 183, 77, 0.5); }
 .og-model-say { color: #b39ddb; overflow-wrap: anywhere; }
 .og-details small { color: #90a4ae; }

@@ -72,7 +72,13 @@ def scene_texts(row, roots):
 
 def wanted(plan):
     """The rows a model is asked about because nothing in Stash says where they go: no studio and no performer, or several."""
-    return [r for r in plan["rows"] if r["status"] == "review" and {"no_match", "multi_performer"} & set(r["codes"])]
+    return [r for r in plan["rows"] if undecided(r)]
+
+
+def undecided(r):
+    """Stash's own data doesn't say where a scene goes. Its folder's name may (basis "path"), or it goes with the other single scenes."""
+    return bool(r["status"] == "review" and {"no_match", "multi_performer"} & set(r["codes"])
+                or r["status"] != "blocked" and (r["basis"] == "path" or (r["basis"] == "single" and not r["had"]["studio"] and len(r["had"]["performers"]) != 1)))
 
 
 def lacking(plan, lib):
@@ -446,7 +452,7 @@ def clusters(plan, lib, most=15):
     """Folders of scenes under Needs review whose names look alike: [[{path, name, scenes}]]."""
     roots, folders = [op.norm_path(s["path"]) for s in lib["stashes"]], {}
     for r in plan["rows"]:
-        if r["status"] == "review" and {"no_match", "multi_performer"} & set(r["codes"]):
+        if undecided(r) and r["basis"] != "path":
             d = os.path.dirname(r["files"][0]["old"])
             if d not in roots:
                 folders.setdefault(d, {"path": d, "name": clean(os.path.basename(d)), "scenes": []})["scenes"].append(r["id"])

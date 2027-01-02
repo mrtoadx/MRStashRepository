@@ -3,7 +3,7 @@
 A [Stash](https://github.com/stashapp/stash) plugin with three tools, opened from the pencil icon in the navbar or from the MRStash menu (MRStashHub):
 
 - **Filename Sanitizer**: finds tag-like words in file names (`_BigTag`, `#Tag`, `[Tag A, Tag B]`), removes them, renames the file and adds the matching tags, after you review the changes.
-- **Organize**: brings your library folders together under one, with a folder per studio or performer. Plan first, disk space checks, undo.
+- **Organize**: brings your library folders together under one, with a folder per studio or performer, and clears up single-scene folders at the top. Plan first, disk space checks, undo.
 - **Folder Tags**: tags everything below a library folder, and new files there as they are scanned.
 
 Needs Python 3 where Stash runs (standard library only). Tested with Stash 0.32.0 and 0.32.1.
@@ -34,21 +34,41 @@ If you use MRStashColdStorage, organize first and then preview it there.
 | a studio | `<root>/<Studio>/`, or `<root>/<Parent>/<Studio>/` with the parent option |
 | no studio, one performer | `<root>/<Performer>/` |
 | no studio, several performers | Needs review (or the first in the alphabet, or your favorite) |
-| neither | Stays, listed under Needs review (or `_Unsorted`, if you name such a folder) |
+| neither | What its folder's name says (next section). Otherwise it stays, listed under Needs review (or `_Unsorted`, if you name such a folder) |
 
-- A scene already in its folder, or anywhere below it, stays. A second plan right after a run is empty.
+- A scene already in its folder, or anywhere below it, stays. A second plan right after a run is empty, or only has what the first run made possible (a folder that now holds one scene).
 - A folder that differs only by case, accents, spaces or punctuation is reused instead of making a near duplicate.
 - Folder names are made safe for Linux, Windows and SMB. Two performers with the same name are told apart by their disambiguation.
 - A performer isn't matched by a first name when another last name follows: a performer called just *Jessica*, or with that alias, isn't suggested for `Jessica Jones - Beach`. Two full names count as alike only if first and last name both are.
-- Scenes without a studio or performer get suggestions from studio and performer names and aliases found in their folder and file names: whole words only, longest first, short and ordinary names only when they are the entire folder name. If no whole name is found, a name that is misspelled, run together or cut short (`rdbarnflms`, `zoe_miler`) is suggested too, when at least 90 percent of the spelling matches; if two names come that close, both are shown at 50 percent. The rules never apply a suggestion by themselves; a connected local model can confirm one (below). Saving it on the scene is a separate tick box.
+- Scenes without a studio or performer get suggestions from studio and performer names and aliases found in their folder and file names: whole words only, longest first, short and ordinary names only when they are the entire folder name. If no whole name is found, a name that is misspelled, run together or cut short (`rdbarnflms`, `zoe_miler`) is suggested too, when at least 90 percent of the spelling matches; if two names come that close, both are shown at 50 percent. Apart from the next section, the rules never apply a suggestion by themselves; a connected local model can confirm one (below). Saving it on the scene is a separate tick box.
 - A name that is taken is never overwritten. You get a free name to accept, and a note if the two look like duplicates (same fingerprint).
+
+### Fewer folders at the top
+
+On by default (*Fewer folders at the top*). It is about the folders directly in a library folder. Like everything else it only makes the plan: what it moves is under **To move**, marked *by folder name* or *single scene*, and nothing moves before **Check** and **Move**.
+
+| Folders like | What happens |
+|---|---|
+| `Zoe Miller - Beach`, `Zoe.Miller.Kitchen`, where Stash knows Zoe Miller but not that Zoe Miller is in the scenes | `<root>/Zoe Miller/` |
+| `Jane Roe - Beach`, `jane.roe.pool`, a name Stash doesn't know | Two or more folders that start with the same name go to `<root>/Jane Roe/` |
+| A folder with one scene and no name to go by, such as `Some Title/Some Title.mp4` | `<root>/Singles/` |
+| A studio or performer with only one scene | No top folder of its own: a studio's scene goes to its performer's folder if that has other scenes, else to `Singles` |
+
+- What Stash knows comes first, then the local model, then the folder name. A name counts if the folder starts with it (after a date or number); for a single scene also if its file starts with it, or if it is the only clear name there.
+- An unknown name has to be two words that aren't ordinary ones, or stand before something like ` - `. It can still be a title instead of a person, so look at these before you move.
+- A folder with several scenes joins such a group as it is, one level down: `Jane Roe/Jane Roe pack 1/`. A folder with several scenes that nothing else groups with stays under Needs review.
+- **Nothing is left behind.** A single scene takes along everything in its folder. A few files get the scene's name in front (`cover.jpg` becomes `Some Title.cover.jpg`). With three or more pictures, or more than ten files, the folder stays as it is, one level down: `Singles/Some Title/`. If something can't come along (a gallery, a zip, a link, a video Stash doesn't know, a folder you left out), the scene waits under Needs review and says what would stay.
+- If only the folder's name says what a file is, it goes into the file name: `Jane Roe - Beach/a8f3c2.mp4` becomes `Jane Roe/Jane Roe - Beach - a8f3c2.mp4`.
+- Once a second scene of a studio or performer turns up, the next plan takes both to their own folder. To give a single scene its own folder now, pick its studio or performer on the scene.
+- Scenes you, or the local model, placed in an earlier run stay there, also alone. Untick *Leave scenes alone that I placed by hand before* to have them looked at again.
+- Another name for `Singles` can be set; empty leaves single scenes in their folders. Studios and performers that are all inside one folder (*More options*) don't count as top folders.
 
 ### What moves and what doesn't
 
 - All files of a scene, together. If one can't move, the others go back.
-- Files next to the video with the same name: `.srt`, `.vtt`, `.funscript`, `.nfo`, `.json` and images. Stash's own move leaves these behind. Other files with that name are listed as staying.
+- Files next to the video with the same name: `.srt`, `.vtt`, `.funscript`, `.nfo`, `.json` and images. Stash's own move leaves these behind. Other files with that name are listed as staying, unless the scene is alone in its folder (above).
 - Renamed subtitles are rescanned afterwards, because Stash remembers subtitles by file name.
-- Images and galleries don't move. Scenes in a folder that is also a gallery, or that holds three or more other images, need your OK because they would be split up.
+- Other images and galleries don't move, except with a whole folder as above. Scenes in a folder that is also a gallery, or that holds three or more other images, need your OK because they would be split up.
 - Files inside zips can't be moved one by one.
 
 ### Disk space and drives
@@ -129,10 +149,10 @@ A server on your network can still pass requests on to the internet. It may decl
 
 **Use**
 
-- **What it is asked about**: every scene under *Needs review* without a studio and performer (or with several performers), and scenes that only lack a studio or only lack performers, if a name in Stash is in sight in their file name, folder or title. Scenes that are already in place aren't asked about.
+- **What it is asked about**: every scene without a studio and performer (or with several performers), also those placed by their folder's name or as a single scene, and scenes that only lack a studio or only lack performers, if a name in Stash is in sight in their file name, folder or title. Scenes that are already in place aren't asked about.
 - **What it does with them**
   - Sure, and the name really stands in the scene's names: the scene goes to **To move**, marked *placed by local model*. Turn this off with *Let the local model place scenes it is sure of*; then it only suggests.
-  - Not sure, a name that isn't in Stash, or the rules read another name just as clearly: it stays under *Needs review* with its suggestion.
+  - Not sure, a name that isn't in Stash, or the rules read another name just as clearly: it stays where the rules had it (*Needs review*, or `Singles`) with its suggestion.
   - A guess of the rules that it judges wrong is turned down. It stays visible on the scene, and you can use it anyway.
   - A scene without performers gets the ones found in its names, also when its studio places it. A scene with a performer but no studio gets a studio to pick. Tick *Also save studios and performers on the scenes* to have them saved in Stash when the files move; a tick box on each scene leaves its performers out. Undo takes them off again.
 - **Ask the local model** under *Needs review* goes on without the time limit, about ten scenes at a time. You can close the window or press **Stop**; started again, it goes on with the rest. It waits up to ten minutes for a server that is busy or starting up (status 429, 502, 503 or 504; it follows `Retry-After`). Stash runs one task at a time, so scans wait meanwhile.
@@ -188,7 +208,7 @@ mutation { runPluginOperation(plugin_id: "MRStashSanitize", args: { mode: "organ
 | `title` | Optional. Offered for scenes without a title |
 | `reason`, `source` | Shown with the suggestion. New ones replace that source's earlier ones for the same scene |
 
-The answer is `{saved, rejected: [{index, error}]}`. Suggestions are stored in `mrstash-sanitize/suggestions.json`. Only the plugin's own model task can place a scene; these always wait for you. The scenes that need one are the rows with `"status": "review"` and `no_match` or `multi_performer` in `codes` in `assets/organize_plan.json`.
+The answer is `{saved, rejected: [{index, error}]}`. Suggestions are stored in `mrstash-sanitize/suggestions.json`. Only the plugin's own model task can place a scene; these always wait for you. The scenes that need one are the rows with `"status": "review"` and `no_match` or `multi_performer` in `codes` in `assets/organize_plan.json`, and those with `"basis": "single"`.
 
 ### The local model in the plan file
 
@@ -203,12 +223,15 @@ For the phone apps and other readers of `assets/organize_plan.json`:
 
 In a decision for `organize_prepare`, `assign: true` on such a row saves its studio or performer and its `details`; `details: false` leaves the details out. The answer counts them in `assign`, `details` and `model`. While Make plan asks the model, the status file's `task` is `model`, and `organize_cancel` stops it; at the end it is `plan` again.
 
+Rows that *Fewer folders at the top* made have `basis` `path` (`basis_id` = `studio:<id>`, `performer:<id>` or `run:<name>`) or `single`. `files[].others` counts the files that come along only because the scene is alone in its folder; they are part of `sidecars`. The code `companions` marks rows that would leave files behind; `accept: true` moves them anyway.
+
 ## Code
 
 | File | |
 |---|---|
 | `MRStashSanitize.py`, `.js` | Filename Sanitizer, Folder Tags, entry point |
 | `organize_plan.py` | Decides where files go. Changes nothing |
+| `organize_folders.py` | What folder names say, and what else is in a scene's folder. Part of the planner |
 | `organize_apply.py` | Moves files: drives, verified copy, journal, recovery, empty folders |
 | `organize_tasks.py` | Talks to Stash, runs the tasks, answers the tab |
 | `organize_ai.py` | Local model: candidates, prompts, what of an answer is believed |
@@ -222,6 +245,7 @@ Tests use made-up files only:
 ```
 python3 -m unittest discover -s tests       # about 5 s
 python3 tests/e2e.py --shots /tmp/shots     # real Stash in Docker, real browser; about 35 s
+python3 tests/e2e_folders.py                # the same for fewer folders at the top; about 20 s
 python3 tests/e2e_model.py                  # the same with a stand-in model server; about 20 s
 python3 tests/eval_models.py                # local models compared on made-up names (see its first lines)
 ```

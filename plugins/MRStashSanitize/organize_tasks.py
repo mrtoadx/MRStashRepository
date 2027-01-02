@@ -311,7 +311,7 @@ def task_plan(stash, state, args, local=None, sleep=time.sleep):
 
 def _job_rows(rows):
     return [{"id": r["id"], "title": r["title"], "basis": r["basis"], "basis_id": r["basis_id"], "manual": r["manual"],
-             "assign": r["assign"], "create": r["create"], "save_details": r["save_details"], "set_title": r["set_title"], "dest_folder": r["dest_folder"],
+             "assign": r["assign"], "create": r["create"], "save_details": r["save_details"], "set_title": r["set_title"], "dest_folder": r["dest_folder"], "had": r.get("had"),
              "files": [{k: f[k] for k in ("id", "old", "new", "size", "sidecars")} for f in r["files"]]} for r in rows]
 
 
@@ -325,7 +325,7 @@ def op_prepare(stash, state, args):
     if not selected:
         raise UserError("Nothing is selected.")
     vols = oa.Volumes()
-    plan = op.build_plan(lib, options, op.Disk(), vols, decisions=decisions, selected=selected,
+    plan = op.build_plan(lib, options, op.Disk(), vols, decisions=decisions, selected=selected, placed=read_json(state.path("placed.json"), {}),
                          suggestions=read_suggestions(state, lib), answers=_answers(state).get("scenes"))
     rows = [r for r in plan["rows"] if r["status"] == "move"]
     space = op.space_check(rows, vols, plan["options"]["reserve_bytes"])
@@ -391,6 +391,9 @@ def _check_row(row, scene, kind):
         return None
     if len(paths) != len(row["files"]):
         return "The scene has other files now. Make a new plan."
+    if row.get("had"):
+        now = {"studio": (scene.get("studio") or {}).get("id"), "performers": sorted(p["id"] for p in scene["performers"])}
+        return None if now == row["had"] else "The scene's studio or performers changed since the plan. Make a new plan."
     if row["basis"] == "studio" and (scene.get("studio") or {}).get("id") != row["basis_id"]:
         return "The scene's studio changed since the plan. Make a new plan."
     if row["basis"] in ("performer", "unsorted", "model") and scene.get("studio") and f'studio:{scene["studio"]["id"]}' != row["basis_id"]:
@@ -574,7 +577,7 @@ def run_job(stash, state, job, args, volumes=None):
                     if s["new"] in here or not os.path.lexists(s["old"]):
                         continue
                     try:
-                        fid = None if os.path.splitext(s["old"])[1].lower() not in op.IMAGE_EXTS else stash.file_id(s["old"])
+                        fid = None if os.path.splitext(s["old"])[1].lower() in op.NO_RECORD_EXTS else stash.file_id(s["old"])
                         mover.move(s["old"], s["new"], row["id"], fid, "sidecar")
                         if os.path.splitext(s["new"])[1].lower() in op.CAPTION_EXTS \
                                 and os.path.basename(s["new"]) != os.path.basename(s["old"]):

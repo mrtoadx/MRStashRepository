@@ -12,6 +12,9 @@ import os
 import re
 import unicodedata
 from collections import Counter
+from types import SimpleNamespace
+
+import organize_folders as fo
 
 PLAN_VERSION = 1
 
@@ -23,6 +26,8 @@ DEFAULT_OPTIONS = {
     "multi_performer": "review",   # review | first | favorite
     "studio_parent": "",           # e.g. "Studios": <root>/Studios/<Studio>/
     "performer_parent": "",
+    "consolidate": True,           # also go by the names folders start with, and give no scene a top folder of its own
+    "singles": "Singles",          # with consolidate: where those scenes go; empty leaves them in a folder of their own
     "unsorted": "",                # e.g. "_Unsorted"; empty leaves those scenes in place, under Needs review
     "filenames": "keep",           # keep | clean
     "collision": "review",         # review | suffix
@@ -43,6 +48,7 @@ LONG_PATH = 240                    # Windows programs without long path support 
 SIDECAR_EXTS = {".srt", ".vtt", ".funscript", ".nfo", ".json", ".jpg", ".jpeg", ".png", ".webp", ".gif"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp"}
 CAPTION_EXTS = {".srt", ".vtt"}
+NO_RECORD_EXTS = CAPTION_EXTS | {".funscript", ".nfo", ".json", ".txt"}        # Stash has no file record for these
 IMAGE_SET_MIN = 3
 RESERVED = {"con", "prn", "aux", "nul", "conin$", "conout$"} | {f"{p}{i}" for p in ("com", "lpt") for i in range(1, 10)}
 
@@ -580,7 +586,7 @@ def check_options(raw, library):
             if not root_of(p, roots):
                 raise PlanError("A chosen folder is outside Stash's library folders. Pick the folders again.")
     o["include"] = o["include"] or roots
-    for k in ("studio_parent", "performer_parent", "unsorted"):
+    for k in ("studio_parent", "performer_parent", "unsorted", "singles"):
         given = str(o[k] or "").strip()
         o[k] = safe_component(given) if given else ""
         if given and not o[k]:
@@ -588,7 +594,7 @@ def check_options(raw, library):
     for k, allowed in CHOICES.items():
         if o[k] not in allowed:
             raise PlanError(f"{k} must be one of: {', '.join(allowed)}")
-    for k in ("nest_parents", "include_gallery_folders", "keep_placed", "ask_model", "model_places"):
+    for k in ("nest_parents", "include_gallery_folders", "keep_placed", "ask_model", "model_places", "consolidate"):
         o[k] = bool(o[k])
     if o["reserve_bytes"] is not None:
         try:
@@ -869,7 +875,7 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
         return None, None, None, "No studio or performer set in Stash", "no_match"
 
     rows, in_place, out_of_scope, excluded = [], 0, 0, 0
-    match_cache, image_cache, alike_cache, all_names = {}, {}, {}, None
+    match_cache, image_cache, alike_cache, all_names = {}, {}, {}, []      # all_names: Names, made when first needed
 
     def loose_images(folder):
         """Images in a folder that aren't a picture of one of its scenes."""
@@ -881,34 +887,19 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
                 and not any(n.startswith(s + ".") for s in vs))
         return image_cache[folder]
 
-    for n, scene in enumerate(sorted(scenes, key=lambda s: int(s["id"]) if str(s["id"]).isdigit() else 0)):
-        if progress and n % 200 == 0:
-            progress(n, len(scenes))
-        files = scene["files"]
-        sid = str(scene["id"])
-        dec = decisions.get(sid) or {}
-        scoped = [f for f in files if in_scope(f["path"], o["include"], o["exclude"])]
-        if not scoped:
-            out_of_scope += 1
-            continue
-        if dec.get("action") == "exclude" or (selected is not None and sid not in selected):
-            excluded += 1
-            continue
-
+    def resolve(scene, dec, first):
+        """What the rules, the names and the local model say about one scene, before looking at what else is in its folder."""
+        sid, files = str(scene["id"]), scene["files"]
         rel, basis, basis_id, reason, code = target(scene, dec)
         dirs = {os.path.dirname(f["path"]) for f in files}
-        if not dec and o["keep_placed"] and placed.get(sid) and all(is_under(d, placed[sid]) for d in dirs):
-            in_place += 1
-            continue
-        chosen = any(dec.get(k) for k in PICKS)
-        first = scoped[0]["path"]
+        chosen, home = any(dec.get(k) for k in PICKS), False
         texts = name_texts(first, scene.get("title"), roots)
         answer = answers.get(sid)
         answer = answer if answer and answer.get("key") == texts_key(texts) else None     # renamed since: what it said is about other names
         said = [dict(s) for s in suggestions.get(sid, []) if s["source"] == MODEL]
         if said:
-            all_names = all_names or Names(library)
-        sure = [s for s in said if s.get("sure") and all_names.backed(s["kind"], s["id"], texts)]
+            all_names.append(Names(library)) if not all_names else None
+        sure = [s for s in said if s.get("sure") and all_names[0].backed(s["kind"], s["id"], texts)]
         sugg, before, rejected, place = [], [], [], None
         if not chosen and basis is None:
             others = [dict(s) for s in suggestions.get(sid, []) if s["source"] != MODEL]
@@ -920,9 +911,9 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
                          "reason": "one of the scene's performers", "source": "stash"}
                         for p in scene["performer_ids"] if p in performers and p not in have]
             if not any(s["confidence"] >= 0.7 and s["source"] == "names" for s in own):
-                all_names = all_names or Names(library)
+                all_names.append(Names(library)) if not all_names else None
                 have = {(s["kind"], s["id"]): s for s in own}
-                for s in spelled_like(texts, all_names, alike_cache):
+                for s in spelled_like(texts, all_names[0], alike_cache):
                     table = studios if s["kind"] == "studio" else performers
                     if s["kind"] == "performer" and scene.get("performer_ids") and s["id"] not in scene["performer_ids"]:
                         continue
@@ -949,9 +940,13 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
                 reason = f'Local model: {place["kind"]} "{place["name"]}" ({place["reason"]})'
             # Already where a good suggestion would put it: nothing to propose.
             elif any(s["confidence"] >= 0.5 and s["source"] not in (MODEL, SPELLING) and all(is_under(d, os.path.join(root, s["folder"])) for d in dirs) for s in sugg):
-                in_place += 1
-                continue
-            if code == "no_match" and o["unsorted"] and not sugg:
+                home = True
+            elif o["consolidate"]:
+                got = by_path_name(scene, first, code, own, rejected)
+                if got:
+                    rel, basis, basis_id, reason = got
+                    code = None
+            if not home and code == "no_match" and o["unsorted"] and not sugg:
                 rel, basis, reason, code = folders.path(root, [o["unsorted"]]), "unsorted", \
                     "No studio or performer; to the unsorted folder", None
         elif basis == "performer" and not chosen:       # a studio would go before the performer, so this is a choice to offer
@@ -959,27 +954,210 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
             for s in sugg:
                 s["folder"] = folder_for(s["kind"], s["id"])
             sugg = [s for s in sugg if s["folder"] and s["folder"] != rel]
+        return SimpleNamespace(rel=rel, basis=basis, basis_id=basis_id, reason=reason, code=code, sugg=sugg, sure=sure, answer=answer, before=before,
+                               rejected=rejected, place=place, texts=texts, chosen=chosen, home=home, had=None, was=basis)
+
+    # ── Fewer folders at the top (option "consolidate") ───────────────────────
+    around = {k: folders.path(root, [o[k]]) if o[k] else None for k in ("studio_parent", "performer_parent", "singles", "unsorted")}
+    if not o["consolidate"]:
+        around["singles"] = None
+    containers = {os.path.join(root, v) for v in around.values() if v}
+    singles = around["singles"]
+    units = fo.Units(scenes, roots, containers)
+    scoped_units = {units.of(f["path"]) for s in scenes for f in s["files"]
+                    if in_scope(f["path"], o["include"], o["exclude"]) or is_under(f["path"], root)} - {None} if o["consolidate"] else set()
+    runs = fo.Runs(scoped_units, index.common).name
+
+    def leading(text, performers_only=(), no=()):
+        """(kind, id) of the one studio or performer a name starts with, or None."""
+        hits = [h for h in fo.lead(text, index) if (h["kind"], h["id"]) not in no]
+        for kind in ("performer",) if performers_only else ("studio", "performer"):
+            ids = {h["id"] for h in hits if h["kind"] == kind and (not performers_only or h["id"] in performers_only)}
+            if ids:
+                return (kind, ids.pop()) if len(ids) == 1 else None
+        return None
+
+    def named(unit):
+        """Where a folder's own name says that it belongs."""
+        hit = leading(os.path.basename(unit))
+        return folder_for(*hit) if hit else folder_for("new_performer", runs[unit]) if unit in runs else None
+
+    together = {}                            # {folder: the top folders that belong in it}
+    for u in scoped_units:
+        together.setdefault(named(u), set()).add(u)
+
+    def by_path_name(scene, first, code, own, rejected):
+        """(folder, basis, basis id, reason) for a scene Stash knows too little about, from the name of its top folder."""
+        unit, no = units.of(first), {(s["kind"], s["id"]) for s in rejected}
+        alone, has = units.single(unit), [p for p in scene.get("performer_ids") or [] if p in performers]
+        table = {"studio": studios, "performer": performers}
+        hit, why = None, ""
+        stem = os.path.splitext(os.path.basename(first))[0]
+        if unit:
+            hit = leading(os.path.basename(unit), has, no)
+            why = f'Folder "{os.path.basename(unit)}" starts with'
+            if not hit and unit in runs:
+                rel, name = folder_for("new_performer", runs[unit]), runs[unit]
+                if rel:
+                    return rel, "path", f"run:{name}", f'{len(together.get(rel, ()))} folders start with "{name}"'
+        if not hit and (alone or not unit):
+            hit, why = leading(stem, has, no), f'File name "{stem}" starts with'
+        if not hit and alone:
+            clear = [s for s in own if s["source"] == "names" and s["confidence"] >= 0.7]
+            of = [s for s in clear if s["kind"] == "studio"] or clear
+            if len(of) == 1:
+                hit, why = (of[0]["kind"], of[0]["id"]), "Its folder or file name contains"
+        rel = hit and folder_for(*hit)
+        if not rel or not (alone or len(together.get(rel, set()) | ({unit} if unit else set())) >= (2 if unit else 1)):
+            return None
+        return rel, "path", f"{hit[0]}:{hit[1]}", f'{why} the {hit[0]} "{table[hit[0]][hit[1]]["name"]}"'
+
+    def by_performer(scene, first):
+        """The same for the performer of a scene whose studio has no other scene."""
+        has = [p for p in scene.get("performer_ids") or [] if p in performers]
+        unit, hit = units.of(first), None
+        if len(has) == 1:
+            hit = has[0]
+        elif has:
+            for text in ([os.path.basename(unit)] if unit else []) + [os.path.splitext(os.path.basename(first))[0]]:
+                hit = hit or (leading(text, has) or (None, None))[1]
+            if not hit and o["multi_performer"] != "review":
+                ps = sorted(has, key=lambda p: performers[p]["name"].casefold())
+                hit = ps[0] if o["multi_performer"] == "first" else next((p for p in ps if performers[p].get("favorite")), None)
+        if hit:
+            return folder_for("performer", hit), "performer", hit, f'performer "{performers[hit]["name"]}"'
+        if unit and not has:
+            hit = leading(os.path.basename(unit))
+            if hit and hit[0] == "performer":
+                return folder_for(*hit), "path", f"performer:{hit[1]}", f'performer "{performers[hit[1]]["name"]}", whose name its folder starts with'
+            if unit in runs:
+                return folder_for("new_performer", runs[unit]), "path", f"run:{runs[unit]}", f'"{runs[unit]}", as its folder is called'
+        return None
+
+    def is_placed(scene):
+        at = o["keep_placed"] and placed.get(str(scene["id"]))
+        return bool(at) and all(is_under(os.path.dirname(f["path"]), at) for f in scene["files"])
+
+    def scope_of(scene):
+        return [f for f in scene["files"] if in_scope(f["path"], o["include"], o["exclude"])]
+
+    def settle():
+        """{scene id: resolve()} for every scene in scope, with small folders given up: a top folder needs two scenes. The user's
+        decisions and selection don't count here, so that checking a selection gives what the plan showed."""
+        found, count, small = {}, Counter(), {}
+        top = lambda rel: rel.split("/")[0]
+        own_folder = lambda rel: os.path.join(root, top(rel)) not in containers
+        for n, scene in enumerate(ordered):
+            if progress and n % 200 == 0:
+                progress(n, len(scenes))
+            sid, scoped, r = str(scene["id"]), scope_of(scene), None
+            if scoped and not is_placed(scene):
+                r = found[sid] = resolve(scene, {}, scoped[0]["path"])
+                if not r.rel and not r.home and singles and (units.single(units.of(scoped[0]["path"])) or is_under(scoped[0]["path"], os.path.join(root, singles))):
+                    why = "No studio or performer found" if r.code == "no_match" else r.reason
+                    r.rel, r.basis, r.code, r.had = singles, "single", None, True
+                    r.reason = f"{why}; the only scene in its folder"
+                    continue
+            if r and r.rel:
+                count[top(r.rel)] += 1
+            else:
+                for t in {os.path.relpath(f["path"], root).split(os.sep)[0] for f in scene["files"] if is_under(f["path"], root) and os.path.dirname(f["path"]) != root}:
+                    count[t] += 1
+        for scene in ordered:
+            r = found.get(str(scene["id"]))
+            if r and r.rel and r.basis not in ("single", "unsorted") and own_folder(r.rel) and count[top(r.rel)] < 2:
+                small[str(scene["id"])] = by_performer(scene, scope_of(scene)[0]["path"])
+        for sid in small:
+            count[top(found[sid].rel)] -= 1
+        for alt in small.values():
+            if alt and alt[0]:
+                count[top(alt[0])] += 1
+        for sid, alt in small.items():
+            r = found[sid]
+            kind, _, id_ = r.basis_id.partition(":") if ":" in r.basis_id else (r.basis, "", r.basis_id)
+            name = id_ if kind == "run" else (studios if kind == "studio" else performers)[id_]["name"]
+            kind = "name" if kind == "run" else kind
+            if alt and alt[0] and (not own_folder(alt[0]) or count[top(alt[0])] > 1):
+                if alt[0] == r.rel:
+                    continue
+                rel, basis, basis_id, to = alt
+                reason = f'The only scene of the {kind} "{name}", so it goes to the {to}' if not to.startswith('"') else f'The only scene of the {kind} "{name}", so it goes to {to}'
+            elif singles:
+                rel, basis, reason = singles, "single", f'The only scene of the {kind} "{name}", so it gets no folder of its own'
+                basis_id = r.basis_id if r.basis == "model" else None
+            else:
+                continue
+            if kind != "name" and not any((s["kind"], s["id"]) == (kind, id_) for s in r.sugg):
+                r.sugg = [{"kind": kind, "id": id_, "name": name, "confidence": 1.0, "reason": "a folder of its own", "source": "stash", "folder": r.rel}] + r.sugg
+            r.rel, r.basis, r.basis_id, r.reason, r.had = rel, basis, basis_id, reason, True
+        return found
+
+    by_id = {str(s["id"]): s for s in scenes}
+    ordered = sorted(scenes, key=lambda s: int(s["id"]) if str(s["id"]).isdigit() else 0)
+    settled = settle() if o["consolidate"] else {}
+
+    for n, scene in enumerate(ordered):
+        if progress and n % 200 == 0 and not settled:
+            progress(n, len(scenes))
+        files = scene["files"]
+        sid = str(scene["id"])
+        dec = decisions.get(sid) or {}
+        scoped = scope_of(scene)
+        if not scoped:
+            out_of_scope += 1
+            continue
+        if dec.get("action") == "exclude" or (selected is not None and sid not in selected):
+            excluded += 1
+            continue
+        if not dec and is_placed(scene):
+            in_place += 1
+            continue
+        first = scoped[0]["path"]
+        res = settled.get(sid)
+        if not res or any(dec.get(k) for k in PICKS):
+            res = resolve(scene, dec, first)
+        if res.home:
+            in_place += 1
+            continue
+        rel, basis, basis_id, reason, code = res.rel, res.basis, res.basis_id, res.reason, res.code
+        sugg, place, chosen = res.sugg, res.place, res.chosen
         # Performers to save on a scene that has none, besides what it is placed by.
-        details = [s for s in sure if s["kind"] == "performer" and f'performer:{s["id"]}' != basis_id] \
-            if basis in ("studio", "model") and not chosen and not [p for p in scene.get("performer_ids") or [] if p in performers] else []
+        details = [s for s in res.sure if s["kind"] == "performer" and f'performer:{s["id"]}' != basis_id] \
+            if res.was in ("studio", "model") and not chosen and not [p for p in scene.get("performer_ids") or [] if p in performers] else []
 
         row = {"id": sid, "title": scene.get("title") or "", "status": "move", "basis": basis, "basis_id": basis_id,
                "reason": reason, "codes": [code] if code else [], "notes": [], "suggestions": sugg,
-               "dest_folder": rel, "assign": bool(dec.get("assign")) and basis in ("suggestion", "model") and not str(basis_id).startswith("new_"),
+               "dest_folder": rel, "assign": bool(dec.get("assign")) and (basis in ("suggestion", "model") or (basis == "single" and bool(basis_id))) and not str(basis_id).startswith("new_"),
                "details": details, "save_details": [s["id"] for s in details] if dec.get("assign") and dec.get("details") is not False else [],
                "create": bool(dec.get("create")) and basis == "suggestion" and str(basis_id).startswith("new_"),
                "set_title": str(dec.get("title") or "").strip()[:200] if not scene.get("title") else "",
-               "manual": basis in ("override", "suggestion", "model"), "files": [], "duplicates": []}
-        where = WHERE.get(all_names.backed(place["kind"], place["id"], texts), "the names") if place else ""
-        row["model"] = None if chosen else _model_note(answer, row, place, where, before, rejected, details)
+               "manual": basis in ("override", "suggestion", "model") or (basis == "path" and basis_id.startswith("run:")),
+               "had": {"studio": scene.get("studio_id"), "performers": sorted(scene.get("performer_ids") or [])} if res.had or basis == "path" else None,
+               "files": [], "duplicates": []}
+        where = WHERE.get(all_names[0].backed(place["kind"], place["id"], res.texts), "the names") if place else ""
+        row["model"] = None if chosen else _model_note(res.answer, row, place, where, res.before, res.rejected, details)
+        if place and basis != "model":
+            row["model"].update(result="suggested", say=f'The local model read the {place["kind"]} "{place["name"]}" in {where}, but has no other scene for that folder.')
         dest = os.path.join(root, *rel.split("/")) if rel else None
         for f in files:
             row["files"].append({"id": str(f["id"]), "old": f["path"], "new": None, "size": int(f.get("size") or 0),
                                  "sidecars": [], "left": []})
+        unit = units.of(first) if o["consolidate"] else None
+        row["unit"] = unit if unit and dest and not is_under(unit, dest) and not is_under(dest, unit) else None
+        row["whole"] = False                 # a folder with several scenes that goes one level down as it is
+        if row["unit"] and not units.single(unit):
+            row["whole"] = basis == "path" and norm_key(os.path.basename(unit)) != norm_key(rel.split("/")[-1])
+            if row["whole"]:
+                sub = folders.path(root, rel.split("/") + [os.path.basename(unit)])
+                if sub:
+                    row["dest_folder"], dest = sub, os.path.join(root, *sub.split("/"))
+            if not row["whole"] or not sub:
+                row["unit"], row["whole"] = None, False
         rows.append((row, scene, dest, dec))
 
     # ── Names, collisions and blockers ────────────────────────────────────────
     moving_from = {f["old"] for r, _, dest, _ in rows if dest for f in r["files"] if not is_under(f["old"], dest)}
+    kept_dirs = set()
     planned, arriving, out = {}, {}, []      # planned: {folder: {name, lower case: path}}
 
     def taken(folder, name, own):
@@ -1055,16 +1233,57 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
             out.append(row)
             continue
 
+        # A scene alone in its folder takes the folder's other files along, so that nothing is orphaned and the folder ends up empty.
+        unit, along, stay, keep = row["unit"], [], [], row["whole"]
+        if unit and not keep:
+            got = fo.companions(unit, own, disk, lambda p: in_scope(p, o["include"], o["exclude"]), library.get("gallery_folders") or {})
+            along, stay = got or ([], [])
+            if o["include_gallery_folders"]:         # chosen: the images stay
+                stay += [(p, "images stay, as you chose") for p, _ in along if os.path.splitext(p)[1].lower() in IMAGE_EXTS]
+                along = [x for x in along if os.path.splitext(x[0])[1].lower() not in IMAGE_EXTS]
+            carrier = next(f for f in row["files"] if is_under(f["old"], unit))
+            cstem = os.path.splitext(os.path.basename(carrier["old"]))[0]
+            side = {os.path.join(os.path.dirname(f["old"]), n) for f in row["files"]
+                    for n, _ in find_sidecars(f["old"], disk.listing(os.path.dirname(f["old"])), stems.get(os.path.dirname(f["old"]), {}))[0]}
+            # Same-named files next to the video are its sidecars already. In a folder kept whole they also keep their names.
+            along = [x for x in along if x[0] not in side]
+            ends = [fo.suffix_of(p, unit, (cstem, os.path.basename(unit))) for p, _ in along]
+            taken_ends = [p[len(os.path.splitext(carrier["old"])[0]):].casefold() for p in side | {carrier["old"]} if p.startswith(os.path.splitext(carrier["old"])[0])]
+            images = sum(os.path.splitext(p)[1].lower() in IMAGE_EXTS for p, _ in along)
+            keep = images >= IMAGE_SET_MIN or len(along) > fo.MOST_FLAT or any(len(e.encode()) > 80 for e in ends) \
+                or len(set(e.casefold() for e in ends) | set(taken_ends)) < len(ends) + len(taken_ends)
+            if keep:
+                name = os.path.basename(unit)
+                if norm_key(name) == norm_key(os.path.basename(dest)):
+                    name = cstem
+                name, k = safe_component(name) or cstem, 1
+                free = name
+                while free.casefold() in _names(dest) or os.path.join(dest, free).casefold() in kept_dirs:
+                    k += 1
+                    free = f"{name} ({k})"
+                dest = os.path.join(dest, free)
+                kept_dirs.add(dest.casefold())
+            for v in {units.of(f["old"]) for f in row["files"]} - {None, unit}:       # the scene's files are in two folders
+                if units.single(v) and not is_under(v, dest) and not is_under(dest, v):
+                    more = fo.companions(v, own, disk, lambda p: in_scope(p, o["include"], o["exclude"]), library.get("gallery_folders") or {})
+                    stay += [(p, "it is in the folder of the scene's other file") for p, _ in more[0] if p not in side] + more[1] if more else []
+            if got is None:
+                soft(row, dec, "companions", "Its folder holds too many other files, or one that can't be read; they would stay there")
+            elif [p for p, why in stay if why != "images stay, as you chose" and os.path.dirname(p) not in (library.get("gallery_folders") or {})]:
+                soft(row, dec, "companions", f"{len(stay)} other {'file' if len(stay) == 1 else 'files'} would stay in its folder: "
+                     + _list([os.path.basename(p) for p, _ in stay[:5]]) + (" and more" if len(stay) > 5 else ""))
+
         moves = []
         for f in row["files"]:
             d, base = os.path.split(f["old"])
             stem, ext = os.path.splitext(base)
-            new_dir = d if is_under(d, dest) else dest
-            new_stem = stem
+            inside = bool(unit) and is_under(d, unit)
+            new_dir = d if is_under(d, dest) else os.path.normpath(os.path.join(dest, os.path.relpath(d, unit))) if inside and keep else dest
+            new_stem = fo.carried_stem(stem, os.path.relpath(d, os.path.dirname(unit)).split(os.sep)) if inside and not keep and row["basis"] in ("path", "single") else stem
             if dec.get("stem") and len(row["files"]) == 1:
                 new_stem = clean_stem(str(dec["stem"]))
             elif o["filenames"] == "clean":
-                new_stem = clean_stem(stem)
+                new_stem = clean_stem(new_stem)
             if new_dir == d and new_stem == stem:
                 f["new"] = f["old"]
                 continue
@@ -1080,10 +1299,18 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
                     left += [(n, "another video with the same name still uses it") for n, _ in side]
                     side = []
             f["left"] = [{"path": os.path.join(d, n), "reason": why} for n, why in left]
-            own_here = own | {os.path.join(d, n) for n, _ in side}
+            side = [(os.path.join(d, n), x, listing[n][2]) for n, x in side]
+            if along and f is carrier:
+                if not keep:
+                    side += [(p, e, size) for (p, size), e in zip(along, ends)]
+            if unit and not row["whole"] and f is carrier:
+                gone = {p for p, _ in along}
+                f["left"] = [x for x in f["left"] if x["path"] not in gone]
+                f["left"] += [{"path": p, "reason": why} for p, why in stay if p not in {x["path"] for x in f["left"]}]
+            own_here = own | {p for p, _, _ in side}
 
             def clash(s):
-                for suffix in [ext] + [x for _, x in side]:
+                for suffix in [ext] + [x for _, x, _ in side]:
                     hit = taken(new_dir, s + suffix, own_here)
                     if hit:
                         return hit
@@ -1108,16 +1335,20 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
                 else:
                     soft(row, dec, "collision", why)
             f["new"] = os.path.join(new_dir, new_stem + ext)
-            f["sidecars"] = [{"old": os.path.join(d, n), "new": os.path.join(new_dir, new_stem + x),
-                              "size": listing[n][2]} for n, x in side]
+            f["sidecars"] = [{"old": p, "new": os.path.join(new_dir, new_stem + x), "size": size} for p, x, size in side]
+            if along and keep and f is carrier:
+                f["sidecars"] += [{"old": p, "new": os.path.join(dest, os.path.relpath(p, unit)), "size": size} for p, size in along]
+            if new_stem != stem and not dec.get("stem") and inside and not keep and row["basis"] in ("path", "single"):
+                row["notes"].append("Its folder's name goes into the file name, so that it isn't lost")
             moves.append(f)
         if not moves:
             in_place += 1
             continue
         for f in moves:
             new_dir = os.path.dirname(f["new"])
+            f["others"] = len([1 for p, _ in along]) if unit and not row["whole"] and f is carrier else 0
             for p in [f["new"]] + [s["new"] for s in f["sidecars"]]:
-                planned.setdefault(new_dir, {})[os.path.basename(p).casefold()] = p
+                planned.setdefault(os.path.dirname(p), {})[os.path.basename(p).casefold()] = p
                 arriving[p] = by_path[f["old"]]
             longest = max([f["new"]] + [s["new"] for s in f["sidecars"]], key=len)
             base = os.path.basename(f["new"])
@@ -1141,7 +1372,7 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
                     if d in library.get("gallery_folders", {}) and loose_images(d):
                         soft(row, dec, "gallery_folder", "Its folder is also a gallery in Stash. Images don't move, so this would split them")
                         break
-                    if loose_images(d) >= IMAGE_SET_MIN:
+                    if loose_images(d) >= IMAGE_SET_MIN and not (unit and is_under(d, unit) and (row["whole"] or along)):
                         soft(row, dec, "image_set", f"Its folder holds {loose_images(d)} other images that wouldn't move with it")
                         break
         if not row["duplicates"]:
@@ -1153,6 +1384,37 @@ def build_plan(library, options, disk, volumes, decisions=None, selected=None, s
                         row["duplicates"] = [{"scene_id": i, "path": p, "match": "looks the same (phash)" if t == "phash"
                                               else "same file content"} for i, p in others[:3]]
         out.append(row)
+
+    # A folder with several scenes that goes one level down: its other files go with the last scene, if all of them go.
+    whole = {}
+    for row in out:
+        if row["whole"]:
+            whole.setdefault(row["unit"], []).append(row)
+    for unit, rs in whole.items():
+        own = {p for r in rs for f in r["files"] for p in [f["old"]] + [s["old"] for s in f["sidecars"]]}
+        known = {f["path"] for sid in units.scenes[unit] for s in [by_id[sid]] for f in s["files"]}
+        got = fo.companions(unit, own | known, disk, lambda p: in_scope(p, o["include"], o["exclude"]), library.get("gallery_folders") or {})
+        along, stay = got or ([], [])
+        if o["include_gallery_folders"]:
+            along = [x for x in along if os.path.splitext(x[0])[1].lower() not in IMAGE_EXTS]
+        if not along and not stay and got:
+            continue
+        last, dest = rs[-1], os.path.join(root, *rs[-1]["dest_folder"].split("/"))
+        if got and len(rs) == len(units.scenes[unit]) and all(r["status"] == "move" for r in rs):
+            f = next(f for f in last["files"] if is_under(f["old"], unit))
+            for p, size in along:
+                new = os.path.join(dest, os.path.relpath(p, unit))
+                if taken(os.path.dirname(new), os.path.basename(new), own):
+                    stay.append((p, "that name is taken there"))
+                    continue
+                planned.setdefault(os.path.dirname(new), {})[os.path.basename(new).casefold()] = new
+                f["sidecars"].append({"old": p, "new": new, "size": size})
+                f["others"] += 1
+            f["left"] += [{"path": p, "reason": why} for p, why in stay]
+        else:
+            last["notes"].append(f"{len(along) + len(stay) or 'Many'} other files stay in the folder until all its scenes can go")
+    for row in out:
+        row.pop("whole"), row.pop("unit")
 
     plan = {"version": PLAN_VERSION, "options": o, "rows": out, "warnings": warnings,
             "counts": {"scenes": len(scenes), "in_place": in_place, "out_of_scope": out_of_scope, "excluded": excluded,

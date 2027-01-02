@@ -48,6 +48,7 @@
     const kindText = k => (isNew(k) ? `new ${k.slice(4)}, not in Stash yet` : k);
     const picked = d => !!d && (KINDS.some(k => d[k]) || !!d.folder);
     const byModel = r => r.basis === "model";
+    const byFolder = r => r.basis === "path", isSingle = r => r.basis === "single";
     // The local model had a hand in this row: placed it, suggested something, found performers or turned a guess down.
     const touched = r => !!r.model && (["placed", "suggested", "details"].includes(r.model.result) || r.model.rejected.length > 0);
     const same = (d, x) => !!d && (x.kind === "folder" ? d.folder === x.id : d[x.kind] === x.id);
@@ -133,6 +134,8 @@
           ce("div", null,
             ce("div", { className: "ft-label" }, "Rules"),
             ce("p", { className: "og-rule" }, "One folder per studio; scenes without a studio go to their performer's folder. Scenes with neither stay where they are until you decide."),
+            tick("consolidate", "Fewer folders at the top: group folders that start with the same name, and give a single scene no folder of its own"),
+            opts.consolidate && text("singles", "Folder for single scenes", "none: leave them in their own folders"),
             pick("multi_performer", "No studio, several performers", [["review", "Ask me"], ["first", "First in the alphabet"], ["favorite", "My favorite, else ask me"]]),
             pick("filenames", "File names", [["keep", "Keep as they are"], ["clean", "Clean: valid on Windows and network drives"]]),
             tick("ask_model", "Make plan also asks the local model, when one is connected"),
@@ -153,7 +156,7 @@
         ),
         ce("div", { className: "og-actions" },
           ce("button", { className: "ss-btn ss-btn-primary", disabled: busy || !opts.dest_root || !opts.include.length, onClick: onPlan }, ce(lib.IconScan), " Make plan"),
-          ce("span", { className: "ft-muted" }, "Nothing moves until you apply. Only scenes and the files next to them move; images and galleries stay."))
+          ce("span", { className: "ft-muted" }, "Nothing moves until you apply. Scenes move with the files that belong to them; galleries stay."))
       );
     }
 
@@ -166,7 +169,7 @@
       const canPick = row.status !== "blocked" && !open && !out;
       const own = dec && (dec.folder || KINDS.some(k => dec[k]));
       const target = own ? `${root}/${dest}/${basename(f.new || f.old)}` : f.new;
-      const soft = row.codes.some(c => ["collision", "gallery_folder", "image_set", "outside_scope"].includes(c));
+      const soft = row.codes.some(c => ["collision", "gallery_folder", "image_set", "outside_scope", "companions"].includes(c));
       const details = row.details || [], no = (row.model && row.model.rejected) || [];
       const shown = [byModel(row) && row.basis_id, ...details.map(s => `${s.kind}:${s.id}`)], chips = row.suggestions.filter(s => !shown.includes(`${s.kind}:${s.id}`));
       const chip = (s, rejected) => {
@@ -182,11 +185,12 @@
         ce("div", { className: "ss-row-body" },
           ce("div", { className: "ss-scene-title" }, ce("span", { className: "ss-scene-id" }, `#${row.id}`), " ", row.title || basename(f.old),
             ce("span", { className: "og-size" }, size(rowSize(row))), row.files.some(x => x.copy) && ce("span", { className: "og-badge" }, "other drive"),
-            byModel(row) && !picked(dec) && !out && ce("span", { className: "og-badge og-ai og-placed" }, "placed by local model")),
+            byModel(row) && !picked(dec) && !out && ce("span", { className: "og-badge og-ai og-placed" }, "placed by local model"),
+            (byFolder(row) || isSingle(row)) && !picked(dec) && !out && ce("span", { className: "og-badge og-by-folder" }, byFolder(row) ? "by folder name" : "single scene")),
           row.files.map((x, i) => ce("div", { key: x.old, className: "og-paths" },
             ce("code", { className: "og-old" }, x.old),
             (i === 0 ? target : x.new) && !out && ce("code", { className: "og-new" }, "→ " + (x.new === x.old && !own ? "stays" : i === 0 ? target : x.new)),
-            x.sidecars.length > 0 && ce("div", { className: "og-note" }, "With it: " + x.sidecars.map(s => basename(s.old)).join(", ")),
+            x.sidecars.length > 0 && ce("div", { className: "og-note" }, "With it: " + x.sidecars.slice(0, 12).map(s => basename(s.old)).join(", ") + (x.sidecars.length > 12 ? ` and ${x.sidecars.length - 12} more files` : "")),
             x.left.map(l => ce("div", { key: l.path, className: "og-note" }, `Stays: ${basename(l.path)} (${l.reason})`)))),
           ce("div", { className: "og-reason" }, out ? "Left out by you" : picked(dec) ? "Picked by you" : row.reason),
           !out && row.model && ce("div", { className: "og-note og-model-say" }, row.model.say),
@@ -353,7 +357,7 @@
     // Folders that may be one studio. Nothing is ticked; ticked folders become ordinary decisions for their scenes.
     function GroupsSheet({ groups, rows, options, onBack, onUse }) {
       const [on, setOn] = useState({});
-      const open = new Set(rows.filter(r => r.status === "review").map(r => r.id));
+      const open = new Set(rows.filter(r => r.status === "review" || isSingle(r)).map(r => r.id));
       const key = (g, f) => g + "|" + f.path;
       const picked = {};
       groups.forEach((g, i) => g.folders.forEach(f => { if (on[key(i, f)]) f.scenes.forEach(id => { if (open.has(id)) picked[id] = g; }); }));
@@ -511,7 +515,7 @@
         const list = [...(ids || selected)], dec = {};
         const byId = new Map(plan.rows.map(r => [r.id, r]));
         for (const id of list) {
-          const d = decisions[id] || {}, row = byId.get(id), auto = !!row && !picked(d) && (byModel(row) || (row.details || []).length > 0);
+          const d = decisions[id] || {}, row = byId.get(id), auto = !!row && !picked(d) && (byModel(row) || (isSingle(row) && !!row.basis_id) || (row.details || []).length > 0);
           if (!decisions[id] && !auto) continue;
           dec[id] = { ...d, assign: assign && (auto || !!(d.studio || d.performer)), create: create && !!(d.new_studio || d.new_performer), title: (titles && row && titleOf(row, d)) || "" };
         }
@@ -603,6 +607,7 @@
               ce("div", { className: "og-summary" },
                 ce("span", null, ce("strong", null, num(plan.counts.in_place, "scene")), " already in place"),
                 ce("span", null, "Top folders: ", ce("strong", null, plan.folders.before), " now, ", ce("strong", null, plan.folders.after_cleanup), " after moving and removing empty ones"),
+                rows.some(r => byFolder(r) || isSingle(r)) && ce("span", { className: "og-fewer" }, `${num(rows.filter(r => byFolder(r) && r.status === "move").length, "scene")} grouped by folder name, ${num(rows.filter(r => isSingle(r) && r.status === "move").length, "single scene")} to ${plan.options.singles}`),
                 ce("span", { className: "ft-muted" }, `Plan from ${new Date(plan.generated_at * 1000).toLocaleString()}`)),
               plan.model && ce("div", { className: `og-model-note ${plan.model.state === "error" ? "og-model-bad" : ""}` },
                 ce("span", { className: "og-badge og-ai" }, "local model"), " ", plan.model.message, " ",
