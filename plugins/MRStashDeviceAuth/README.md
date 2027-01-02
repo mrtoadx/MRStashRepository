@@ -35,6 +35,8 @@ Topic guides in [`docs/`](docs/):
 - [Sidecar endpoints quick reference](docs/endpoints.md)
 - [MR Stash plugin tools (headset)](docs/plugin-tools.md): Sanitize, VR Tagger,
   Duplicate Manager, Transcode, Sourcerer and the Civitai key
+- [Cold storage folders (phone apps)](docs/cold-storage.md): list and change
+  MRStashColdStorage's folders, and read their sync status
 - [Delete requests and their undo window](docs/delete-requests.md)
 - [Tests](docs/testing.md)
 - [Troubleshooting](docs/troubleshooting.md)

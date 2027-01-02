@@ -1,5 +1,10 @@
 /**
- * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.17.0
+ * MRStashDeviceAuth — MRStashDeviceAuth.js  v0.18.0
+ *
+ * Changelog v0.18.0
+ * -----------------
+ * - Sidecar only: MRStashColdStorage's folder list and sync status in the plugin tools, for the phone apps.
+ *   The "Plugin tools for headsets" description says so.
  *
  * Changelog v0.17.0
  * -----------------
@@ -930,7 +935,8 @@
                 settingRow("plugin_tools", "Plugin tools for headsets",
                     "The MR Stash button in the headset's Stash Browser can run the MRStash plugins: Filename " +
                     "Sanitizer (renames and moves files; its Organize moves scenes into other folders), Folder Tags, VR Tagger, Duplicate Manager scans and " +
-                    "Transcode (writes new files next to the originals). Headsets can also create tags and " +
+                    "Transcode (writes new files next to the originals). They can also change which folders Cold Storage " +
+                    "backs up, and browse the folder names on this server to pick one. Headsets can also create tags and " +
                     "change tags on many items at once.", { danger: true }),
                 ce("div", { className: "sda-section-label" }, "⚡ Skip the approval queue"),
                 settingRow("auto_approve_delete", "Auto-approve delete requests",

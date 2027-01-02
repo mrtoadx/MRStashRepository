@@ -5,7 +5,8 @@ assets/coldstorage_status.json for the UI. That file holds counts, local paths a
 key, never object ids (they'd tie the opaque names in the storage to the original ones).
 
 The Cold Storage window's form talks to the modes in OPERATIONS through runPluginOperation, which answers at once:
-settings, save, test, restore_key, folders (the folder browser), folder (edit the list of folders to store), and for the Compare view compare_rows (one page of the
+settings, save, test, restore_key, folders (the folder browser), folder (edit the list of folders to store), folder_status
+(the list with each folder's sync status; MRStashDeviceAuth passes it and the two before it on to the phone apps), and for the Compare view compare_rows (one page of the
 last comparison) and compare_prepare (a selection made in it, for the apply_selection task). The comparison itself, the
 hashes it needed and the selections are 0600 files next to the password: full path lists never go into assets/. The NAS password arrives there and goes straight into a 0600 file in
 <Stash's config folder>/mrstash-coldstorage/, next to the key the plugin makes for a NAS. It never goes into Stash's
@@ -114,6 +115,7 @@ def settings_to_cfg(raw):
 # run or connection test in STORED_FILE, so the window can show it, and offer folders that aren't in the list.
 
 STORED_FILE = "stored.json"
+SYNC_FILE = "folder_status.json"        # what the last runs did and found, per folder: see remember_runs
 
 
 def parse_folders(raw):
@@ -151,26 +153,156 @@ def remember_stored(found, cfg):
         return
     old, paths = stored_folders(), {f["name"]: f["path"] for f in cfg["folders"]}
     rows = [dict(f, path=paths.get(f["name"]) or old.get(f["name"], {}).get("path")) for f in found]
-    data = {"at": int(time.time()), "storage": cfg["nas_path"] or cfg["storage_path"] or cfg["zfs_dataset"], "folders": rows}
+    data = {"at": int(time.time()), "storage": storage_id(cfg), "folders": rows}
     write_private(STORED_FILE, json.dumps(data).encode())
 
 
 def folder_list(cfg):
     """What the window shows: the folders in the list, and those only the storage knows (`others`)."""
     data = colddelta.read_json(private_path(STORED_FILE)) if PRIVATE_DIR else {}
-    same = data.get("storage") == (cfg["nas_path"] or cfg["storage_path"] or cfg["zfs_dataset"])
+    same = data.get("storage") == (storage_id(cfg))
     stored = {f["name"]: f for f in data.get("folders") or []} if same else {}
     if "" in stored and cfg["folders"]:          # not rewritten with names yet
         name = cfg["owner"] or (cfg["folders"][0]["name"] if cfg["owner"] == "" and len(cfg["folders"]) == 1 else "")
         stored[name] = dict(stored.pop(""), name=name)
-    listed = []
+    listed, runs, run = [], remembered_runs(cfg), last_run()
     for f in cfg["folders"]:
         row = dict(f, here=os.path.isdir(f["path"]))
+        row["sync"] = folder_sync(row, runs.get(f["name"]) or {}, run)
         if same:
             known = stored.pop(f["name"], {})
             row.update({k: known.get(k, 0) for k in ("files", "bytes", "compressed")})
         listed.append(row)
     return {"folders": listed, "others": list(stored.values()), "stored_at": data.get("at") if same else None}
+
+
+# ── Each folder's sync status ──────────────────────────────────────────────────
+# The status file is about the last run as a whole. What a run did and found per folder is kept in SYNC_FILE, and
+# folder_sync puts it together with the run that's going on now.
+
+INTERRUPTED = "the run was stopped before it finished"
+
+
+def storage_id(cfg):
+    return cfg["nas_path"] or cfg["storage_path"] or cfg["zfs_dataset"]
+
+
+def remembered_runs(cfg):
+    """{folder name: what remember_runs kept}, when it's about the storage that's set now."""
+    data = colddelta.read_json(private_path(SYNC_FILE)) if PRIVATE_DIR else {}
+    return data.get("folders") or {} if data.get("storage") == storage_id(cfg) else {}
+
+
+def remember_runs(cfg, run, per_folder=None, error=None):
+    """Keep what a run did and found, per folder. run: the Status data; per_folder: from the engine's summary, or None
+    when the run failed as a whole (error). A run also looks at folders it isn't about: of those only the states count."""
+    if not PRIVATE_DIR:
+        return
+    old, now, rows, mode = remembered_runs(cfg), int(time.time()), {}, run["mode"]
+    for f in cfg["folders"]:
+        name, found = f["name"], (per_folder or {}).get(f["name"])
+        row = dict(old.get(name) or {})
+        if row.get("path") != f["path"]:        # somewhere else now: what was found there says nothing about here
+            row = {"path": f["path"], "last_sync": row.get("last_sync")}
+        if found and found["states"] is not None:
+            row.update(checked_at=now, states=found["states"], empty=found["empty"])
+        if name in run["folders"]:
+            last = {"mode": mode, "state": "done", "finished_at": now, "uploaded": 0, "downloaded": 0, "errors": 0,
+                    "error": None, "error_detail": []}
+            if not found:
+                last.update(state="error", error=error)
+            else:
+                last.update({k: found[k] for k in ("uploaded", "downloaded", "errors", "error_detail")})
+                if found["offline"]:
+                    last.update(state="error", error="the folder wasn't there; is a drive not mounted?")
+                elif not found["complete"]:
+                    last.update(state="error", error="the run stopped before every file of this folder was done")
+                elif found["errors"]:
+                    last["state"] = "done_with_errors"
+                elif mode in ("sync", "upload", "download") and not found["empty"]:
+                    row["last_sync"] = {"at": now, "mode": mode}
+            row["last_run"] = last
+        rows[name] = row
+    write_private(SYNC_FILE, json.dumps({"storage": storage_id(cfg), "folders": rows}).encode())
+
+
+def process_start(pid):
+    """When a process started (clock ticks), so a later one with the same pid isn't taken for it. None: can't tell,
+    or there's no such process."""
+    try:
+        with open(f"/proc/{int(pid)}/stat") as f:
+            return int(f.read().rpartition(")")[2].split()[19])
+    except (OSError, ValueError, TypeError, IndexError):
+        return None
+
+
+def last_run():
+    """The last run of any task, from the status file; None before the first. A run whose process is gone (cancelled in
+    Stash, a restart) is "interrupted", though the file still says running."""
+    st = colddelta.read_json(os.path.join(ASSETS_DIR, STATUS_FILE))
+    if not st.get("state"):
+        return None
+    out = {k: st.get(k) for k in ("state", "mode", "started_at", "updated_at", "finished_at", "done", "total", "message", "error")}
+    out.update(folders=st.get("folders") or [], by_folder=st.get("by_folder") or {},
+               damaged=len((st.get("summary") or {}).get("damaged") or []))
+    if st["state"] == "running":
+        alive = process_start(st.get("pid")) == st["pid_start"] if st.get("pid_start") else \
+            time.time() - (st.get("updated_at") or 0) < 600
+        if not alive:
+            out.update(state="interrupted", finished_at=st.get("updated_at"), error=INTERRUPTED)
+    return out
+
+
+def folder_sync(f, known, run):
+    """One folder's sync status. state, the first that applies: running; offline (the folder isn't there); error (the last
+    run that was about it failed, or some of its files did); empty (though files are stored from it: a sync leaves it
+    alone); not_checked (since it was added or moved); pending (the next sync has something to do); attention (files a
+    sync leaves alone: conflicts, and what can't be checked); in_sync. The numbers are from checked_at: what changed in
+    the folder after that isn't known."""
+    same = known.get("path") == f["path"]
+    last, states = known.get("last_run") if same else None, known.get("states") if same else None
+    mine = run if run and f["name"] in run["folders"] else None
+    if mine and mine["state"] == "interrupted":
+        last = {"mode": mine["mode"], "state": "interrupted", "finished_at": mine["finished_at"], "uploaded": None,
+                "downloaded": None, "errors": 0, "error": mine["error"], "error_detail": []}
+
+    def count(*names):
+        found = [states[s] for s in names if s in states]
+        return {k: sum(c[k] for c in found) for k in ("files", "bytes")}
+
+    out = {"state": None, "progress": None, "checked_at": known.get("checked_at") if same else None, "counts": None,
+           "last_sync": known.get("last_sync"), "last_run": last}
+    if states is not None:
+        out["counts"] = {"in_sync": count("in_sync"), "to_upload": count("new_here", "changed_here"),
+                         "to_download": count("newer_there", "storage_new", "unknown"), "moved": count("moved"),
+                         "storage_only": count("deleted", "kept"), "attention": count("conflict", "moved_there", "blocked")}
+    todo = out["counts"] or {}
+    if mine and mine["state"] == "running":
+        out["state"], out["progress"] = "running", mine["by_folder"].get(f["name"])
+    elif not f["here"]:
+        out["state"] = "offline"
+    elif last and last["state"] != "done":
+        out["state"] = "error"
+    elif same and known.get("empty"):
+        out["state"] = "empty"
+    elif states is None:
+        out["state"] = "not_checked"
+    elif any(todo[k]["files"] for k in ("to_upload", "to_download", "moved")):
+        out["state"] = "pending"
+    else:
+        out["state"] = "attention" if todo["attention"]["files"] else "in_sync"
+    return out
+
+
+def folder_status(cfg):
+    """The list with each folder's sync status, the storage and the last run, for the phone apps. Says where the storage is
+    and whether it's set up, but not the login, the key file or the ZFS command."""
+    nas = bool(cfg["nas_path"])
+    run = last_run()
+    return dict(folder_list(cfg), run=run and {k: v for k, v in run.items() if k != "by_folder"}, storage={
+        "kind": "nas" if nas else "zfs" if cfg["zfs_dataset"] else "folder" if cfg["storage_path"] else None,
+        "name": cfg["nas_path"] or cfg["zfs_dataset"] or cfg["storage_path"] or None,
+        "configured": bool(read_private(PASSWORD_FILE) if nas else storage_id(cfg))})
 
 
 def edit_folder(args, raw, store):
@@ -206,7 +338,9 @@ def edit_folder(args, raw, store):
             raw["local_dir"] = path
         mine["path"] = path
     elif do == "switch":
-        mine["on"] = args.get("on") is True
+        if not isinstance(args.get("on"), bool):
+            raise err("say whether the folder is on or off")
+        mine["on"] = args["on"]
     elif do == "remove":
         folders = [f for f in folders if f is not mine]
     else:
@@ -495,7 +629,7 @@ def is_folder(entry):
         return False
 
 
-OPERATIONS = ("settings", "save", "test", "restore_key", "folders", "folder", "compare_rows", "compare_prepare")
+OPERATIONS = ("settings", "save", "test", "restore_key", "folders", "folder", "folder_status", "compare_rows", "compare_prepare")
 
 
 def operate(mode, args, raw, store):
@@ -504,6 +638,8 @@ def operate(mode, args, raw, store):
         return save_settings(args, raw, store)
     if mode == "folder":
         return edit_folder(args, raw, store)
+    if mode == "folder_status":
+        return folder_status(cfg)
     if mode == "restore_key":
         return restore_key(args, cfg)
     if mode == "compare_rows":
@@ -525,6 +661,8 @@ class Status:
     def __init__(self, mode):
         self.path = os.path.join(ASSETS_DIR, STATUS_FILE)
         self.data = {"state": "running", "mode": mode, "started_at": int(time.time()), "pid": os.getpid(),
+                     "pid_start": process_start(os.getpid()),
+                     "folders": [], "by_folder": {},        # names of the folders it's about; files done and to do in each
                      "run": secrets.token_hex(4),
                      "done": 0, "total": 0, "message": "starting"}
         self.last = 0
@@ -543,10 +681,11 @@ class Status:
         os.replace(tmp, self.path)
 
     def progress(self, done, total, msg):
+        new = total != self.data["total"]       # a next step: shown at once, its first file can take an hour
         self.data.update(done=done, total=total, message=msg)
         if total:
             log(f"{min(max(done / total, 0), 1):.3f}", "p")
-        self.write()
+        self.write(force=new)
 
     def finish(self, state, **extra):
         self.data.update(state=state, finished_at=int(time.time()), **extra)
@@ -555,6 +694,14 @@ class Status:
 
 def run_task(mode, cfg, url=None, apikey=None, args=None):
     status, args, extra = Status(mode), args or {}, {}
+
+    def failed_run(error):
+        status.finish("error", error=error)
+        try:
+            remember_runs(cfg, status.data, error=error)
+        except OSError as e:
+            log(f"Couldn't keep the folders' status: {e}", "w")
+
     try:
         if mode == APPLY:
             chosen = take_selection(args.get("token"))
@@ -564,18 +711,27 @@ def run_task(mode, cfg, url=None, apikey=None, args=None):
             if not isinstance(args["folders"], list) or not args["folders"]:
                 raise coldstorage.ColdStorageError("which folders?")
             cfg = dict(cfg, only=args["folders"])
+        names = [f["name"] for f in cfg["folders"]]
+        about = extra["selection"]["folders"] if extra else cfg["only"] if "only" in cfg else \
+            names if mode == "compare" else [] if mode in ("check", "verify", "cleanup") else \
+            [f["name"] for f in cfg["folders"] if f["on"]]
+        status.data["folders"] = [n for n in names if n in about]
+        status.write(force=True)
         if mode == "compare" and not PRIVATE_DIR:
             private_path(REPORT_FILE)       # says what's wrong
         summary = coldstorage.run(with_report(with_secrets(cfg)), mode, log=log, progress=status.progress,
-                                  forbidden_dirs=[PLUGIN_DIR], **extra)
+                                  forbidden_dirs=[PLUGIN_DIR], tally=status.data["by_folder"], **extra)
         remember_stored(summary.pop("stored_folders"), cfg)
+        per_folder = summary.pop("per_folder", None)
+        if per_folder is not None:
+            remember_runs(cfg, status.data, per_folder)
     except (coldstorage.ColdStorageError, smbnas.NasError) as e:
         log(str(e), "e")
-        status.finish("error", error=str(e))
+        failed_run(str(e))
         return 1
     except Exception as e:  # unexpected: keep the UI from showing "running" forever
         log(f"{type(e).__name__}: {e}", "e")
-        status.finish("error", error=f"{type(e).__name__}: {e}")
+        failed_run(f"{type(e).__name__}: {e}")
         raise
 
     if summary.get("downloaded") and url and not cfg.get("no_scan_after_download"):

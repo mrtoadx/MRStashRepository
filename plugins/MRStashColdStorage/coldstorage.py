@@ -853,7 +853,7 @@ READ_ONLY = ("preview", "compare")
 
 
 def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=(), selection=None, confirmed=False,
-        drive_ok=False):
+        drive_ok=False, tally=None):
     """One cold storage run. mode: preview | sync | upload | download | check | verify | cleanup | compare, or with a
     selection (Report.selection) keep | restore | delete. delete also needs confirmed, and drive_ok when files may be
     missing because a drive isn't mounted.
@@ -862,7 +862,9 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=(), select
     Manifest.fit), nas_path + nas_user + nas_password (a NAS; wins over the ZFS keys), storage_path, zfs_dataset, zfs_manage,
     zfs_keep_unlocked, zfs_command, key_file, compression, compression_level, skip_verify, report_file (the comparison,
     rewritten by every run that looks at both sides except preview), hash_cache.
+    tally: a dict to fill with {folder name: {"done": files, "total": files}} while files are transferred.
     Returns a summary dict (no opaque ids in it)."""
+    tally = {} if tally is None else tally
     roots, only = _folders_of(cfg, mode)
     codec = (cfg.get("compression") or "gzip").strip().lower()
     level = cfg.get("compression_level")
@@ -938,11 +940,12 @@ def run(cfg, mode, log=print, progress=None, zfs=None, forbidden_dirs=(), select
         if mode == "compare":
             rows = look.report(save=True)
             summary["counts"] = rows.counts()
+            summary["per_folder"] = look.per_folder(rows, tally)
             return summary
         if mode in ALLOWED:
-            _run_selection(s, look, mode, selection, drive_ok, summary)
+            _run_selection(s, look, mode, selection, drive_ok, summary, tally)
         else:
-            if not _run_plan(s, look, mode, direction, only, summary):
+            if not _run_plan(s, look, mode, direction, only, summary, tally):
                 return summary
         progress(1, 1, "done")
         stored_now()
@@ -1042,10 +1045,31 @@ class Look:
         self.state.save()
         if self.cfg.get("report_file"):
             self.find()
-            self.report(save=True)
+            return self.report(save=True)
+        return None
+
+    def per_folder(self, report, tally, uploaded=(), downloaded=(), errors=()):
+        """What a run did and found, for each folder in the list: {name: {"states": as Report.counts (None without a
+        report), "offline", "empty" (though files are stored from it), "complete": nothing was left undone, "uploaded",
+        "downloaded", "errors": files, "error_detail": the first [path, why]}}"""
+        name, out = self.roots.name, {}
+        stored = {name(rel) for rel in self.s.listed()}
+        for n, _ in self.roots.folders:
+            mine, t = [e for e in errors if name(e[0]) == n], tally.get(n, {"done": 0, "total": 0})
+            out[n] = {"states": report.counts(n) if report else None, "offline": n in self.scan.offline,
+                      "empty": n in self.scan.empty and n in stored, "complete": t["done"] >= t["total"],
+                      "uploaded": sum(name(r) == n for r in uploaded), "downloaded": sum(name(r) == n for r in downloaded),
+                      "errors": len(mine), "error_detail": mine[:20]}
+        return out
 
 
-def _run_plan(s, look, mode, direction, only, summary):
+def _count(tally, roots, rels):
+    """Start tally (see run) for the files that are about to be transferred."""
+    for rel in rels:
+        tally.setdefault(roots.name(rel), {"done": 0, "total": 0})["total"] += 1
+
+
+def _run_plan(s, look, mode, direction, only, summary, tally):
     """preview, sync, upload and download, for the folders in only. False when there's nothing to finish (preview)."""
     log, progress, state, local, moves = s.log, s.progress, look.state, look.scan.files, look.found.moves
     p, after = make_plan(look.scan, s.listed(), state, direction, look.found, look.hasher.failed)
@@ -1069,7 +1093,9 @@ def _run_plan(s, look, mode, direction, only, summary):
     summary["skipped_detail"] = detail + [(r, "linked folder, not followed") for r in look.scan.linked[:50]]
     summary["pending"] = {"upload": p["upload"][:500], "download": p["download"][:500]}
     if mode == "preview":
+        summary["per_folder"] = look.per_folder(look.report(), tally)
         return False
+    _count(tally, s.roots, p["upload"] + p["download"])
 
     if applies and (moves or look.found.edited or look.found.touched):
         s.manifest.files = {**{r: e for r, e in s.manifest.files.items() if r not in s.roots}, **after}
@@ -1096,6 +1122,7 @@ def _run_plan(s, look, mode, direction, only, summary):
                 if _ends_run(e):
                     break
             done += 1
+            tally[s.roots.name(rel)]["done"] += 1
             if s.checkpoint():
                 state.save()
         for rel in p["download"]:
@@ -1103,12 +1130,13 @@ def _run_plan(s, look, mode, direction, only, summary):
             if not _download(s, state, rel, downloaded, errors):
                 break
             done += 1
+            tally[s.roots.name(rel)]["done"] += 1
     finally:
         try:
             s.checkpoint(force=True)
         finally:
             state.save()           # also when the run fails: what was synced counts as having been here
-    look.finish()
+    summary["per_folder"] = look.per_folder(look.finish(), tally, uploaded, downloaded, errors)
     summary.update({"uploaded": len(uploaded), "downloaded": len(downloaded), "downloaded_paths": downloaded[:500],
                     "downloaded_to": sorted({s.roots.name(r) for r in downloaded}),
                     "errors": errors[:200]})
@@ -1132,7 +1160,7 @@ def _download(s, state, rel, downloaded, errors):
     return True
 
 
-def _run_selection(s, look, action, selection, drive_ok, summary):
+def _run_selection(s, look, action, selection, drive_ok, summary, tally):
     """keep, restore or delete the selected files. Each one is checked again first: what changed since the comparison
     is skipped and reported."""
     state, skipped, todo = look.state, [], []
@@ -1184,6 +1212,7 @@ def _run_selection(s, look, action, selection, drive_ok, summary):
         summary["left_objects"] = s.delete([row["path"] for row in todo])
         done = [row["path"] for row in todo]
     elif action == "restore":
+        _count(tally, s.roots, [row["path"] for row in todo])
         try:
             for i, row in enumerate(todo):
                 s.progress(i, len(todo), f"downloading {row['path']}")
@@ -1192,11 +1221,12 @@ def _run_selection(s, look, action, selection, drive_ok, summary):
                     skipped.append((row["path"], why))
                 elif not _download(s, state, row["path"], done, errors):
                     break
+                tally[s.roots.name(row["path"])]["done"] += 1
         finally:
             state.save()
         summary.update({"downloaded": len(done), "downloaded_paths": done[:500],
                         "downloaded_to": sorted({s.roots.name(r) for r in done})})
-    look.finish()
+    summary["per_folder"] = look.per_folder(look.finish(), tally, (), done if action == "restore" else (), errors)
     summary.update({"action_files": len(done), "action_bytes": sum(sizes[r] for r in done), "selected": len(selection["rows"]),
                     "not_done": len(skipped), "skipped_detail": skipped[:200], "errors": errors[:200]})
     if skipped:

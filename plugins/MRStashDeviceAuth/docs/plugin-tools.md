@@ -34,6 +34,11 @@ for headsets** in Stash. While it is on:
   and the sidecar logs no argument values. `organize_suggest` is left out: it is
   for other tools on the server. How the apps call it all is in MRStashiOS
   `Shared/organize.md`.
+- **Cold Storage (MRStashColdStorage 1.5.0+, sidecar 0.18.0, task #1899):** the
+  phone apps list the folders it backs up with their sync status, change that
+  list, and browse folder names on the server to pick one. Not the storage's
+  login or key, and no tasks. Routes and examples are in
+  [cold-storage.md](cold-storage.md).
 - **Sourcerer (MRStashSourcerer 2.4.0+, sidecar 0.12.0):** Civitai Info
   (preview/apply), its Folder Tags rules, *Look up Civitai metadata* and the
   Civitai collection sync (list the account's collections, add/remove/re-check

@@ -112,6 +112,16 @@ versions are read. Without it (a new Stash, or a lost file) nothing is called de
 after the deletion, so after updating, files you had offloaded can show up like that once: open Compare and choose
 *Keep in storage only* **before the next sync** if you don't want them back.
 
+### On the phone
+
+`folder_status` (an operation like the window's own) answers the list of folders with each one's sync status: running with
+progress, pending, in sync, the last sync, errors. MRStashDeviceAuth 0.18.0+ passes it on to paired phones, with the
+changes to the list and the folder browser, when its *Plugin tools for headsets* is on. The password, the key and the other
+settings aren't passed on. Fields and examples: `docs/cold-storage.md` in MRStashDeviceAuth.
+
+What the last runs did and found per folder is in `folder_status.json`, a 0600 file next to the NAS password. It's filled
+by the first run after the update to 1.5, and is as old as the last run: nothing watches the folders in between.
+
 ## Compare
 
 **Compare** in the Cold Storage window shows every file's state, with a filter per state and per folder, a path search, sorting
@@ -311,7 +321,8 @@ the Compare view in a headless Chrome. Checked on 2027-01-01 against Stash v0.32
 files: sync, a move through Stash's `moveFiles`, a renamed folder, deletions, keep, restore, delete and a missing drive.
 `tests/test_multi.py` covers several folders: the list, moves between them, rewritten sidecars, folders that are empty or not
 there, and storages from earlier versions. `tests/test_folders.py` covers the folder browser and the list in the window: the listing, and the window in a headless Chrome (skipped when there
-is none; `COLDSTORAGE_CHROME` names one).
+is none; `COLDSTORAGE_CHROME` names one). `tests/test_folder_status.py` covers each folder's status: every state, errors and
+progress per folder, runs that fail, stop early or are killed, and that no login is in the answer.
 
 `python3 tests/e2e.py [--shots DIR]` drives the window in a throwaway Stash container with made-up clips and a private
 Samba share (Docker, `smbd` and Chrome): three folders, backing up and restoring one of them, a clip renamed into another

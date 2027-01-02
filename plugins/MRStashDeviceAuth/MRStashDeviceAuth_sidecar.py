@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """
-MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.17.0
+MRStashDeviceAuth Sidecar — MRStashDeviceAuth_sidecar.py  v0.18.0
 
 Flask HTTP server that runs inside the Stash Docker container on port 9997
 (configurable). Stash executes this via the plugin task system.
+
+Changelog v0.18.0
+-----------------
+- MRStashColdStorage in the plugin tools (task #1899, the phone apps): the operations
+  folder_status, folder and folders list the cold storage folders with their sync
+  status, change the list and browse for a folder. Not the storage's login or key, and
+  no tasks. The client contract is docs/cold-storage.md.
 
 Changelog v0.17.0
 -----------------
@@ -2457,6 +2464,16 @@ PLUGIN_TOOLS = {
         # The files Sourcerer's own modal reads; none holds the key (its state files aren't listed).
         # civitai_recipes.json (Sourcerer 2.7.0+, task #692): the generation recipes LewdGen reads as known-good.
         "assets": re.compile(r"^civitai_(status|report|lookup|collections|sync|sync_status|recipes)\.json$"),
+    },
+    # MRStashColdStorage 1.5.0+ (task #1899, docs/cold-storage.md): its list of folders and their sync status.
+    # Not `settings`, `save`, `test` or `restore_key` (the NAS login, the key, where the storage is), and no tasks.
+    "MRStashColdStorage": {
+        "label":  "Cold Storage",
+        "tasks":  {},
+        "operations": {"folder_status": {},
+                       "folder": {"do": str, "name": str, "path": str, "on": bool},
+                       "folders": {"path": str}},
+        "assets": re.compile(r"(?!)"),      # none: folder_status has what an app needs
     },
 }
 PLUGIN_TOOL_FORCED_ARGS = {("MRStashTranscode", "Transcode Scene"): {"copy_to_new": "true"}}

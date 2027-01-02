@@ -32,6 +32,10 @@ which tasks, operations, arguments and types pass, that booleans stay booleans,
 plugin refusals and Stash errors, token and plugin tools, and that the model
 server's key isn't logged.
 
+`tests/test_cold_storage_tools.py` fakes Stash and covers MRStashColdStorage: which operations,
+arguments and types pass, that its settings, login, key, files and tasks don't, and that the examples
+in [cold-storage.md](cold-storage.md) are valid JSON.
+
 ---
 
 Back to the [README](../README.md).
